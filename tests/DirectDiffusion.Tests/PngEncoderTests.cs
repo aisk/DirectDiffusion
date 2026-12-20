@@ -1,7 +1,6 @@
+using DirectDiffusion.Cli;
 using DirectDiffusion.Images;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.PixelFormats;
+using Vortice.WIC;
 
 namespace DirectDiffusion.Tests;
 
@@ -50,13 +49,11 @@ public class PngEncoderTests
     {
         ImageResult image = Sample(width, height);
 
-        using Image<Rgb24> decoded = Image.Load<Rgb24>(image.ToPng());
+        ImageResult decoded = ImageFile.Decode(new MemoryStream(image.ToPng()));
 
         Assert.That(decoded.Width, Is.EqualTo(width));
         Assert.That(decoded.Height, Is.EqualTo(height));
-        var pixels = new byte[width * height * 3];
-        decoded.CopyPixelDataTo(pixels);
-        Assert.That(pixels, Is.EqualTo(image.Rgb24));
+        Assert.That(decoded.Rgb24, Is.EqualTo(image.Rgb24));
     }
 
     [Test]
@@ -64,11 +61,13 @@ public class PngEncoderTests
     {
         byte[] png = Sample(16, 16).ToPng("a prompt\nSteps: 20, Seed: 1");
 
-        using Image<Rgb24> decoded = Image.Load<Rgb24>(png);
+        using var factory = new IWICImagingFactory();
+        using IWICBitmapDecoder decoder = factory.CreateDecoderFromStream(new MemoryStream(png));
+        using IWICBitmapFrameDecode frame = decoder.GetFrame(0);
+        using IWICMetadataQueryReader reader = frame.MetadataQueryReader;
+        object? text = reader.GetMetadataByName("/tEXt/{str=parameters}").Value;
 
-        var text = decoded.Metadata.GetPngMetadata().TextData.Single();
-        Assert.That(text.Keyword, Is.EqualTo("parameters"));
-        Assert.That(text.Value, Is.EqualTo("a prompt\nSteps: 20, Seed: 1"));
+        Assert.That(text, Is.EqualTo("a prompt\nSteps: 20, Seed: 1"));
     }
 
     [Test]

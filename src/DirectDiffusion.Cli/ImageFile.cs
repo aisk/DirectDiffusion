@@ -1,44 +1,48 @@
 using DirectDiffusion.Images;
 using DirectDiffusion.Pipeline;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
+using Vortice.Mathematics;
+using Vortice.WIC;
 
 namespace DirectDiffusion.Cli;
 
 /// <summary>Reading and writing image files, which the command line does
-/// with ImageSharp. The models speak planar CHW floats in [-1, 1]; ImageSharp
+/// with the Windows Imaging Component for reading and the library's own
+/// encoder for writing. The models speak planar CHW floats in [-1, 1]; WIC
 /// speaks packed rows.</summary>
 internal static class ImageFile
 {
     /// <summary>An image file as [1, 3, size, size] in [-1, 1], centre-cropped
-    /// to a square.</summary>
+    /// to a square and turned the right way up by its EXIF tag.</summary>
     public static float[] LoadSquare(string path, int size)
     {
-        using Image<Rgb24> image = Image.Load<Rgb24>(path);
-        image.Mutate(context => context.Resize(new ResizeOptions
-        {
-            Size = new Size(size, size),
-            Mode = ResizeMode.Crop,
-            Sampler = KnownResamplers.Bicubic,
-        }));
+        using var factory = new IWICImagingFactory();
+        using IWICBitmapDecoder decoder = factory.CreateDecoderFromFileName(path);
+        using IWICBitmapFrameDecode frame = decoder.GetFrame(0);
+        using IWICFormatConverter rgb = ToRgb24(factory, frame);
+
+        // Scale so the shorter side is exactly size, then take the centre.
+        // A centred square stays centred under any turn or flip, so the
+        // orientation can wait until after the crop.
+        SizeI source = rgb.Size;
+        double scale = (double)size / Math.Min(source.Width, source.Height);
+        int width = Math.Max(size, (int)Math.Round(source.Width * scale));
+        int height = Math.Max(size, (int)Math.Round(source.Height * scale));
+        using IWICBitmapScaler scaler = factory.CreateBitmapScaler();
+        scaler.Initialize(rgb, (uint)width, (uint)height, BitmapInterpolationMode.HighQualityCubic);
+
+        var packed = new byte[size * size * 3];
+        var centre = new RectI((width - size) / 2, (height - size) / 2, size, size);
+        scaler.CopyPixels(centre, (uint)(size * 3), packed);
+        ImageResult square = Orient(new ImageResult(size, size, packed), Orientation(frame));
 
         var chw = new float[3 * size * size];
         int plane = size * size;
-        image.ProcessPixelRows(accessor =>
+        for (int pixel = 0; pixel < plane; pixel++)
         {
-            for (int y = 0; y < size; y++)
-            {
-                Span<Rgb24> row = accessor.GetRowSpan(y);
-                for (int x = 0; x < size; x++)
-                {
-                    int pixel = y * size + x;
-                    chw[pixel] = row[x].R / 255.0f * 2.0f - 1.0f;
-                    chw[plane + pixel] = row[x].G / 255.0f * 2.0f - 1.0f;
-                    chw[2 * plane + pixel] = row[x].B / 255.0f * 2.0f - 1.0f;
-                }
-            }
-        });
+            chw[pixel] = square.Rgb24[pixel * 3] / 255.0f * 2.0f - 1.0f;
+            chw[plane + pixel] = square.Rgb24[pixel * 3 + 1] / 255.0f * 2.0f - 1.0f;
+            chw[2 * plane + pixel] = square.Rgb24[pixel * 3 + 2] / 255.0f * 2.0f - 1.0f;
+        }
         return chw;
     }
 
@@ -48,11 +52,22 @@ internal static class ImageFile
     /// EXIF tag before it is cropped.</summary>
     public static ImageResult LoadRgb24(string path)
     {
-        using Image<Rgb24> image = Image.Load<Rgb24>(path);
-        image.Mutate(context => context.AutoOrient());
-        var rgb = new byte[image.Width * image.Height * 3];
-        image.CopyPixelDataTo(rgb);
-        return new ImageResult(image.Width, image.Height, rgb);
+        using var stream = File.OpenRead(path);
+        return Decode(stream);
+    }
+
+    /// <summary>Image bytes as packed RGB24 rows at their own size, turned the
+    /// right way up by their EXIF tag. Any alpha is dropped, not composited.</summary>
+    public static ImageResult Decode(Stream stream)
+    {
+        using var factory = new IWICImagingFactory();
+        using IWICBitmapDecoder decoder = factory.CreateDecoderFromStream(stream);
+        using IWICBitmapFrameDecode frame = decoder.GetFrame(0);
+        using IWICFormatConverter rgb = ToRgb24(factory, frame);
+        SizeI size = rgb.Size;
+        var packed = new byte[size.Width * size.Height * 3];
+        rgb.CopyPixels((uint)(size.Width * 3), packed);
+        return Orient(new ImageResult(size.Width, size.Height, packed), Orientation(frame));
     }
 
     /// <summary>Write [1, 3, H, W] in [-1, 1] as a PNG.</summary>
@@ -60,9 +75,66 @@ internal static class ImageFile
         SavePacked(Pixels.ToRgb24(chw, height, width), height, width, path);
 
     /// <summary>Write packed RGB24 rows as a PNG.</summary>
-    public static void SavePacked(byte[] rgb, int height, int width, string path)
+    public static void SavePacked(byte[] rgb, int height, int width, string path) =>
+        new ImageResult(width, height, rgb).SavePng(path);
+
+    private static IWICFormatConverter ToRgb24(IWICImagingFactory factory, IWICBitmapSource source)
     {
-        using var bitmap = Image.LoadPixelData<Rgb24>(rgb, width, height);
-        bitmap.SaveAsPng(path);
+        IWICFormatConverter converter = factory.CreateFormatConverter();
+        converter.Initialize(source, PixelFormat.Format24bppRGB).CheckError();
+        return converter;
+    }
+
+    /// <summary>The frame's EXIF orientation, 1 to 8; 1, upright, when the
+    /// format or the file has none.</summary>
+    private static int Orientation(IWICBitmapFrameDecode frame)
+    {
+        try
+        {
+            using IWICMetadataQueryReader reader = frame.MetadataQueryReader;
+            object? value = reader.GetMetadataByName("System.Photo.Orientation").Value;
+            int orientation = value is null ? 1 : Convert.ToInt32(value);
+            return orientation is >= 1 and <= 8 ? orientation : 1;
+        }
+        catch (SharpGen.Runtime.SharpGenException)
+        {
+            // No metadata block, or no orientation in it.
+            return 1;
+        }
+    }
+
+    /// <summary>Packed rows turned from how they are stored to how the EXIF
+    /// orientation says they are shown: 2 mirrors, 3 turns half way, 4 flips,
+    /// 5 transposes, 6 turns a quarter clockwise, 7 transposes across the
+    /// other diagonal, 8 turns a quarter anticlockwise.</summary>
+    internal static ImageResult Orient(ImageResult image, int orientation)
+    {
+        if (orientation == 1)
+        {
+            return image;
+        }
+        int w = image.Width, h = image.Height;
+        bool swaps = orientation >= 5;
+        int outW = swaps ? h : w, outH = swaps ? w : h;
+        var output = new byte[image.Rgb24.Length];
+        for (int y = 0; y < outH; y++)
+        {
+            for (int x = 0; x < outW; x++)
+            {
+                (int sx, int sy) = orientation switch
+                {
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (y, h - 1 - x),
+                    7 => (w - 1 - y, h - 1 - x),
+                    8 => (w - 1 - y, x),
+                    _ => throw new ArgumentOutOfRangeException(nameof(orientation)),
+                };
+                image.Rgb24.AsSpan((sy * w + sx) * 3, 3).CopyTo(output.AsSpan((y * outW + x) * 3, 3));
+            }
+        }
+        return new ImageResult(outW, outH, output);
     }
 }
