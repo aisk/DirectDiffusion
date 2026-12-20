@@ -62,7 +62,8 @@
              Link="DirectML.dll" CopyToOutputDirectory="PreserveNewest" Visible="false"
              PackagePath="runtimes\win-$(DirectMLArch)\native\" />
     <Content Include="$(PkgVortice_DirectML)\runtimes\win-$(DirectMLArch)\DirectML.Debug.dll"
-             Link="DirectML.Debug.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" Pack="false" />
+             Link="DirectML.Debug.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never"
+             Visible="false" Pack="false" />
   </ItemGroup>
   <!-- The other architecture's DirectML and the license, added at pack time:
        an item for a file another item already packs or excludes is dropped. -->
