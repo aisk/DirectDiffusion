@@ -70,6 +70,25 @@ internal static class ImageFile
         return Orient(new ImageResult(size.Width, size.Height, packed), Orientation(frame));
     }
 
+    /// <summary>Packed RGB24 rows scaled to exactly <paramref name="width"/>
+    /// by <paramref name="height"/>, the aspect ratio not kept: what the web
+    /// UI calls "just resize". <see cref="Pixels.Resample"/> crops instead.</summary>
+    public static byte[] Stretch(ImageResult image, int width, int height)
+    {
+        if (image.Width == width && image.Height == height)
+        {
+            return image.Rgb24;
+        }
+        using var factory = new IWICImagingFactory();
+        using IWICBitmap source = factory.CreateBitmapFromMemory((uint)image.Width, (uint)image.Height,
+            PixelFormat.Format24bppRGB, image.Rgb24, (uint)(image.Width * 3));
+        using IWICBitmapScaler scaler = factory.CreateBitmapScaler();
+        scaler.Initialize(source, (uint)width, (uint)height, BitmapInterpolationMode.HighQualityCubic);
+        var packed = new byte[width * height * 3];
+        scaler.CopyPixels((uint)(width * 3), packed);
+        return packed;
+    }
+
     /// <summary>Write [1, 3, H, W] in [-1, 1] as a PNG.</summary>
     public static void SavePlanar(float[] chw, int height, int width, string path) =>
         SavePacked(Pixels.ToRgb24(chw, height, width), height, width, path);

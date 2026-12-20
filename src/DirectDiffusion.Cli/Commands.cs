@@ -37,6 +37,16 @@ internal static class Commands
             "[--step-seeds same|continue] [--json] --checkpoint file",
             GenerateCommand.ValueOptions, GenerateCommand.FlagOptions, true,
             (device, line) => GenerateCommand.Run(device!, line)),
+        new Command("serve",
+            "serve [--port n] [--out-dir folder] [--negative text] [--size n | --width n --height n] " +
+            "[--steps n] [--guidance g] [--sampler euler|euler-a|dpmpp-2m|dpmpp-2m-sde] " +
+            "[--schedule leading|linspace|karras|exponential|ays] [--clip-skip n] " +
+            CommandLine.ComponentUsage() + " [--denoiser-vram MiB|auto] [--weights fp16|int8|w8a8] " +
+            "[--compute fp32|fp16] [--backend auto|directml|kernels] [--whole-vae] " +
+            "[--lora file[:weight] ...] [--lora-dir folder ...] [--set name=text ...] " +
+            "[--snippet-dir folder ...] --checkpoint file",
+            ServeCommand.ValueOptions, ServeCommand.FlagOptions, true,
+            (device, line) => ServeCommand.Run(device!, line)),
     };
 
     /// <summary>The checks and dumps for working on the library itself, run

@@ -28,7 +28,7 @@ internal static class GenerateCommand
 
     /// <summary>What --seed random picks from: room above it for the seeds
     /// a count and a sequence count on from it.</summary>
-    private const int RandomSeedLimit = 1 << 30;
+    internal const int RandomSeedLimit = 1 << 30;
 
     public static int Run(DmlDevice device, CommandLine line)
     {
@@ -105,17 +105,51 @@ internal static class GenerateCommand
         IReadOnlyList<(StepRun Step, GenerationOptions Options)> Runs) Read(CommandLine line)
     {
         IModelFamily family = line.Family();
+        GenerationOptions options = Defaults(line, family) with
+        {
+            Prompt = line.Argument ?? "an astronaut riding a horse on mars, highly detailed",
+            Seed = line.Value("--seed") == "random"
+                ? Random.Shared.Next(RandomSeedLimit)
+                : line.Seed(),
+        };
+        options = Reference(line, options);
+        options = Variation(line, options);
+
+        int count = line.Int("--count", 1);
+        if (count < 1)
+        {
+            CommandLine.Fail($"--count {count}: at least 1");
+        }
+        (string[] steps, bool continueSeeds) = Steps(line);
+        RunPlan plan = Plan(line, options, steps, count, continueSeeds);
+
+        GenerationPipeline pipeline = ModelFamilies.PipelineFor(family);
+        var runs = new List<(StepRun, GenerationOptions)>();
+        foreach (StepRun step in plan.Steps)
+        {
+            GenerationOptions run = options with
+            {
+                Prompt = step.Prompt, Negative = plan.Negative, Loras = step.Loras,
+            };
+            CommandLine.Prepare(pipeline, run);
+            runs.Add((step, run));
+        }
+        return (family, count, runs);
+    }
+
+    /// <summary>What every run of the command line shares, whatever its
+    /// prompt and seed: the model and its files, the sampling settings, the
+    /// memory and precision options and the LoRAs given with --lora. Serve
+    /// takes the same options as the defaults of the requests it answers.</summary>
+    internal static GenerationOptions Defaults(CommandLine line, IModelFamily family)
+    {
         (int width, int height) = line.Size(1024);
         var options = new GenerationOptions
         {
-            Prompt = line.Argument ?? "an astronaut riding a horse on mars, highly detailed",
             Negative = line.Value("--negative") ?? "",
             Width = width,
             Height = height,
             Steps = line.Int("--steps", 20),
-            Seed = line.Value("--seed") == "random"
-                ? Random.Shared.Next(RandomSeedLimit)
-                : line.Seed(),
             Guidance = line.Float("--guidance", family.DefaultGuidance),
             Sampler = line.Value("--sampler") switch
             {
@@ -143,30 +177,7 @@ internal static class GenerateCommand
             TileVae = !line.Flag("--whole-vae"),
         };
         options = line.DenoiserMemory(options, family);
-        options = Reference(line, options);
-        options = Variation(line, options);
-        options = line.Loras(options);
-
-        int count = line.Int("--count", 1);
-        if (count < 1)
-        {
-            CommandLine.Fail($"--count {count}: at least 1");
-        }
-        (string[] steps, bool continueSeeds) = Steps(line);
-        RunPlan plan = Plan(line, options, steps, count, continueSeeds);
-
-        GenerationPipeline pipeline = ModelFamilies.PipelineFor(family);
-        var runs = new List<(StepRun, GenerationOptions)>();
-        foreach (StepRun step in plan.Steps)
-        {
-            GenerationOptions run = options with
-            {
-                Prompt = step.Prompt, Negative = plan.Negative, Loras = step.Loras,
-            };
-            CommandLine.Prepare(pipeline, run);
-            runs.Add((step, run));
-        }
-        return (family, count, runs);
+        return line.Loras(options);
     }
 
     /// <summary>The run as the pipeline will get it: snippets expanded —
@@ -180,38 +191,13 @@ internal static class GenerateCommand
     private static RunPlan Plan(CommandLine line, GenerationOptions options, string[] steps,
         int count, bool continueSeeds)
     {
-        IReadOnlyList<string> folders = line.Values("--lora-dir");
-        foreach (string folder in folders)
-        {
-            if (!Directory.Exists(folder))
-            {
-                CommandLine.Fail($"--lora-dir {folder}: no such folder");
-            }
-        }
-        if (folders.Count == 0)
-        {
-            folders = LoraLibrary.DefaultFolders(options.CheckpointPath);
-        }
-
+        IReadOnlyList<string> folders = LoraFolders(line, options.CheckpointPath);
         RunPlan? plan = RunPlanner.Plan(options.Prompt, options.Negative, steps,
             SnippetOptions.Resolver(line), options.Loras, folders, options.Seed, count,
             continueSeeds, out PlanProblem? problem);
         if (plan is null)
         {
-            return CommandLine.Fail<RunPlan>(problem!.Kind switch
-            {
-                PlanProblemKind.StepWithoutSteps =>
-                    $"the {problem.Where} has {PromptTemplate.Format(problem.Name)} but no --step was given",
-                PlanProblemKind.MissingSnippet =>
-                    $"the {problem.Where} refers to {PromptTemplate.Format(problem.Name)}, which nothing " +
-                    $"defines; give it with --set {problem.Name}=text or a folder with --snippet-dir",
-                PlanProblemKind.CyclicSnippet =>
-                    $"{PromptTemplate.Format(problem.Name)} refers to itself, through however many others",
-                PlanProblemKind.MissingLora =>
-                    $"<lora:{problem.Name}>: no {problem.Name}{LoraLibrary.Extension} under " +
-                    $"{string.Join(", ", folders)}; give its folder with --lora-dir",
-                _ => $"<lora:{problem.Name}>: the weight is not a number",
-            });
+            return CommandLine.Fail<RunPlan>(Describe(problem!, folders));
         }
         foreach (StepRun step in plan.Steps)
         {
@@ -230,6 +216,38 @@ internal static class GenerateCommand
         }
         return plan;
     }
+
+    /// <summary>The folders '&lt;lora:name&gt;' tags are looked for in:
+    /// those given with --lora-dir, or, given none, the checkpoint's own
+    /// folder and a loras/Lora folder beside it.</summary>
+    internal static IReadOnlyList<string> LoraFolders(CommandLine line, string checkpointPath)
+    {
+        IReadOnlyList<string> folders = line.Values("--lora-dir");
+        foreach (string folder in folders)
+        {
+            if (!Directory.Exists(folder))
+            {
+                CommandLine.Fail($"--lora-dir {folder}: no such folder");
+            }
+        }
+        return folders.Count > 0 ? folders : LoraLibrary.DefaultFolders(checkpointPath);
+    }
+
+    /// <summary>Why a prompt could not be planned, as one sentence.</summary>
+    internal static string Describe(PlanProblem problem, IReadOnlyList<string> folders) => problem.Kind switch
+    {
+        PlanProblemKind.StepWithoutSteps =>
+            $"the {problem.Where} has {PromptTemplate.Format(problem.Name)} but no --step was given",
+        PlanProblemKind.MissingSnippet =>
+            $"the {problem.Where} refers to {PromptTemplate.Format(problem.Name)}, which nothing " +
+            $"defines; give it with --set {problem.Name}=text or a folder with --snippet-dir",
+        PlanProblemKind.CyclicSnippet =>
+            $"{PromptTemplate.Format(problem.Name)} refers to itself, through however many others",
+        PlanProblemKind.MissingLora =>
+            $"<lora:{problem.Name}>: no {problem.Name}{LoraLibrary.Extension} under " +
+            $"{string.Join(", ", folders)}; give its folder with --lora-dir",
+        _ => $"<lora:{problem.Name}>: the weight is not a number",
+    };
 
     /// <summary>--step text, any number of times: the sequence, one run of
     /// the prompt per step with the step's text where '{step}' is, or on
@@ -330,7 +348,7 @@ internal static class GenerateCommand
     /// <summary>Not an error — the size runs. It just spends 3.3 GiB more than
     /// it has to, which on a 16 GiB card can be the difference between running
     /// and hanging the device. Warned before the loading, not after.</summary>
-    private static void WarnAboutSize(IModelFamily family, GenerationOptions options)
+    internal static void WarnAboutSize(IModelFamily family, GenerationOptions options)
     {
         if (!family.SizeWastesMemory(options.Height, options.Width))
         {
@@ -352,7 +370,7 @@ internal static class GenerateCommand
     /// <summary>The progress line of one run. On a console it is redrawn in
     /// place; into a pipe or a file, where a carriage return leaves every
     /// redraw behind, it is a line per stage instead.</summary>
-    private sealed class Trace(string label)
+    internal sealed class Trace(string label)
     {
         private Stage? _stage;
 
