@@ -125,15 +125,11 @@ internal sealed class HttpServer : IDisposable
                         request = await ReadAsync(stream, reading.Token);
                     }
                     Check(request);
-                    response = await _handle(request);
+                    response = await HandleAsync(request);
                 }
                 catch (HttpException exception)
                 {
                     response = HttpResponse.Error(exception.Status, exception.Message);
-                }
-                catch (Exception exception) when (exception is not (IOException or OperationCanceledException))
-                {
-                    response = HttpResponse.Error(500, exception.Message);
                 }
                 using var writing = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                 writing.CancelAfter(IoTimeout);
@@ -150,6 +146,22 @@ internal sealed class HttpServer : IDisposable
             {
                 // The caller went away or never finished asking.
             }
+        }
+    }
+
+    /// <summary>The handler's answer, or its failure as one: an exception it
+    /// throws, an IOException from a file it writes included, is the
+    /// caller's 500, not the connection going away.</summary>
+    private async Task<HttpResponse> HandleAsync(HttpRequest request)
+    {
+        try
+        {
+            return await _handle(request);
+        }
+        catch (Exception exception) when (exception is not HttpException)
+        {
+            Console.Error.WriteLine($"{request.Method} {request.Path}: {exception.Message}");
+            return HttpResponse.Error(500, exception.Message);
         }
     }
 
