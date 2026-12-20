@@ -94,6 +94,18 @@ ddiffusion generate "1girl, hatsune miku" --size 1024 --steps 20 --seed 1 --chec
 ddiffusion generate "1girl, hatsune miku" --lora style.safetensors:0.8 --checkpoint model.safetensors
 ```
 
+`--seed random` picks a seed and prints it, and `--json` puts one JSON object with each image's path, seed and parameters on standard output, everything else going to standard error. The PNGs carry their parameters in the A1111 format.
+
+`ddiffusion serve` keeps one model loaded behind a local HTTP server that speaks the AUTOMATIC1111 web UI's API, so the load is paid once rather than per image:
+
+```
+ddiffusion serve --port 7860 --checkpoint model.safetensors
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:7860/sdapi/v1/txt2img \
+  -d '{"prompt": "1girl, hatsune miku", "seed": -1, "send_images": false, "save_images": true}'
+```
+
+It answers `txt2img`, `img2img`, `progress`, `interrupt`, `sd-models`, `options`, `samplers`, `schedulers` and `loras` under `/sdapi/v1/`, on 127.0.0.1 only. Fields left out take the defaults serve was started with (the same options as generate). A field for something not done here, such as hires fix, face restoration, scripts or inpainting, is accepted at the value that turns it off and refused otherwise; an unknown field is refused. With `save_images` the images go under `--out-dir` and their paths are listed in `info` as `paths`. The model is fixed while serving: pick another by starting another.
+
 Run it without arguments for the full list of commands. The checks and dumps for working on the library itself are under `ddiffusion debug`, and `ddiffusion debug smoke` checks the graph layers against a CPU reference without a model. The tool is x64 only for now.
 
 ## Performance
