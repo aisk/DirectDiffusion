@@ -251,6 +251,17 @@ public class CommandLineTests
             .Runs[0].Options;
         Assert.That((varied.VariationSeed, varied.VariationStrength), Is.EqualTo((7, 0.2f)));
 
+        // --seed random picks one, and every image counts on from it; only
+        // --seed takes the word.
+        var picked = Read(sdxl, "--seed", "random", "--count", "3").Runs[0];
+        Assert.That(picked.Options.Seed, Is.InRange(0, (1 << 30) - 1));
+        Assert.That(picked.Step.Seeds, Is.EqualTo(new[]
+            { picked.Options.Seed, picked.Options.Seed + 1, picked.Options.Seed + 2 }));
+        Assert.That(() => Read(sdxl, "--seed", "randomly"),
+            Throws.TypeOf<UsageException>().With.Message.Contains("--seed"));
+        Assert.That(() => Read(sdxl, "--variation-strength", "0.2", "--variation-seed", "random"),
+            Throws.TypeOf<UsageException>().With.Message.Contains("--variation-seed"));
+
         // Qwen-Image is a family of its own on the command line, with its
         // own two files; Anima's are refused for it with the part's name.
         string qwenImage = files.Write("qwen21", FakeSafetensors.QwenImageDit());

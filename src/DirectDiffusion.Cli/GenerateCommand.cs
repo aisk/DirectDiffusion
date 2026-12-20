@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Json;
 using DirectDiffusion.Dml;
 using DirectDiffusion.Images;
 using DirectDiffusion.Models;
@@ -22,15 +24,24 @@ internal static class GenerateCommand
     }.Concat(SnippetOptions.ValueOptions)
      .Concat(CommandLine.ComponentOptions()).ToArray();
 
-    public static readonly string[] FlagOptions = { "--whole-vae" };
+    public static readonly string[] FlagOptions = { "--whole-vae", "--json" };
+
+    /// <summary>What --seed random picks from: room above it for the seeds
+    /// a count and a sequence count on from it.</summary>
+    private const int RandomSeedLimit = 1 << 30;
 
     public static int Run(DmlDevice device, CommandLine line)
     {
         (IModelFamily family, int count,
             IReadOnlyList<(StepRun Step, GenerationOptions Options)> runs) = Read(line);
         string output = line.Value("--out") ?? "generated.png";
+        var written = new List<WrittenImage>();
 
         WarnAboutSize(family, runs[0].Options);
+        if (line.Value("--seed") == "random")
+        {
+            Console.WriteLine($"Seed {runs[0].Options.Seed}");
+        }
 
         // Across steps the denoiser is the same model, so it stays where it
         // is between them — the seconds it takes to build are the whole cost
@@ -43,8 +54,9 @@ internal static class GenerateCommand
         foreach ((StepRun step, GenerationOptions run) in runs)
         {
             string label = step.InSequence ? $"step {step.Index + 1}/{step.Count} " : "";
+            var trace = new Trace(label);
             ImageResult[] images = pipeline.Generate(device, run, step.Seeds,
-                new SynchronousProgress<Snapshot>(snapshot => Trace(label, snapshot)), cache: cache,
+                new SynchronousProgress<Snapshot>(trace.Report), cache: cache,
                 prompts: prompts);
 
             for (int i = 0; i < images.Length; i++)
@@ -52,11 +64,37 @@ internal static class GenerateCommand
                 string name = !step.InSequence && count == 1
                     ? output
                     : Numbered(output, step.FilePrefix, step.Seeds[i]);
-                ImageFile.SavePacked(images[i].Rgb24, images[i].Height, images[i].Width, name);
+                string parameters = A1111Parameters.Format(run, step.Seeds[i], family);
+                images[i].SavePng(name, parameters);
                 Console.WriteLine($"Wrote {name}");
+                written.Add(new WrittenImage(Path.GetFullPath(name), step.Seeds[i],
+                    step.InSequence ? step.Index : null, parameters));
             }
         }
+        if (line.Flag("--json"))
+        {
+            WriteJson(written);
+        }
         return 0;
+    }
+
+    /// <summary>One image as --json reports it.</summary>
+    private sealed record WrittenImage(string Path, int Seed, int? Step, string Parameters);
+
+    /// <summary>The images written, as one JSON object on the standard output
+    /// itself: everything else the command prints went to the error stream
+    /// (Program sends it there under --json), so this is all a program reading
+    /// the output has to parse.</summary>
+    private static void WriteJson(IReadOnlyList<WrittenImage> written)
+    {
+        using var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+        stdout.WriteLine(JsonSerializer.Serialize(new
+        {
+            images = written.Select(image => new
+            {
+                path = image.Path, seed = image.Seed, step = image.Step, parameters = image.Parameters,
+            }),
+        }));
     }
 
     /// <summary>The command line as the runs it asks for, one per step, each
@@ -75,7 +113,9 @@ internal static class GenerateCommand
             Width = width,
             Height = height,
             Steps = line.Int("--steps", 20),
-            Seed = line.Seed(),
+            Seed = line.Value("--seed") == "random"
+                ? Random.Shared.Next(RandomSeedLimit)
+                : line.Seed(),
             Guidance = line.Float("--guidance", family.DefaultGuidance),
             Sampler = line.Value("--sampler") switch
             {
@@ -309,17 +349,34 @@ internal static class GenerateCommand
         Path.GetDirectoryName(output) ?? "",
         $"{Path.GetFileNameWithoutExtension(output)}-{prefix}{seed}{Path.GetExtension(output)}");
 
-    private static void Trace(string label, Snapshot snapshot)
+    /// <summary>The progress line of one run. On a console it is redrawn in
+    /// place; into a pipe or a file, where a carriage return leaves every
+    /// redraw behind, it is a line per stage instead.</summary>
+    private sealed class Trace(string label)
     {
-        string position = snapshot.TotalSteps > 0
-            ? $" {snapshot.Step}/{snapshot.TotalSteps}" : "";
-        string which = snapshot.TotalImages > 1
-            ? $" image {snapshot.Image + 1}/{snapshot.TotalImages}" : "";
-        Console.Write($"\r[{snapshot.Elapsed.TotalSeconds,5:0} s] " +
-                      $"{label}{snapshot.Stage.Label()}{which}{position}    ");
-        if (snapshot.TotalSteps == 0)
+        private Stage? _stage;
+
+        public void Report(Snapshot snapshot)
         {
-            Console.WriteLine();
+            if (Console.IsOutputRedirected)
+            {
+                if (snapshot.Stage != _stage)
+                {
+                    _stage = snapshot.Stage;
+                    Console.WriteLine($"[{snapshot.Elapsed.TotalSeconds,5:0} s] {label}{snapshot.Stage.Label()}");
+                }
+                return;
+            }
+            string position = snapshot.TotalSteps > 0
+                ? $" {snapshot.Step}/{snapshot.TotalSteps}" : "";
+            string which = snapshot.TotalImages > 1
+                ? $" image {snapshot.Image + 1}/{snapshot.TotalImages}" : "";
+            Console.Write($"\r[{snapshot.Elapsed.TotalSeconds,5:0} s] " +
+                          $"{label}{snapshot.Stage.Label()}{which}{position}    ");
+            if (snapshot.TotalSteps == 0)
+            {
+                Console.WriteLine();
+            }
         }
     }
 }

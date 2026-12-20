@@ -30,6 +30,13 @@ try
 {
     CommandLine line = CommandLine.Parse(commandArgs, Commands.ValueOptionsOf(command),
         command.FlagOptions);
+    // Under --json the standard output carries the command's one JSON answer
+    // and nothing else: every line written along the way goes to the error
+    // stream instead, and the command writes its answer to the stream itself.
+    if (line.Flag("--json"))
+    {
+        Console.SetOut(Console.Error);
+    }
     if (!command.OpensDevice)
     {
         return command.Run(null, line);

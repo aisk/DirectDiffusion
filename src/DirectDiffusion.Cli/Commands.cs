@@ -27,14 +27,14 @@ internal static class Commands
             (_, line) => TagsCommand.Run(line)),
         new Command("generate",
             "generate <prompt> [--negative text] [--size n | --width n --height n] " +
-            "[--steps n] [--seed n] [--count n] [--variation-seed n] [--variation-strength 0..1] " +
+            "[--steps n] [--seed n|random] [--count n] [--variation-seed n] [--variation-strength 0..1] " +
             "[--guidance g] [--sampler euler|euler-a|dpmpp-2m|dpmpp-2m-sde] " +
             "[--schedule leading|linspace|karras|exponential|ays] [--clip-skip n] [--out file] " +
             CommandLine.ComponentUsage() + " [--denoiser-vram MiB|auto] [--weights fp16|int8|w8a8] " +
             "[--compute fp32|fp16] [--backend auto|directml|kernels] [--whole-vae] " +
             "[--image file --strength 0..1] [--lora file[:weight] ...] [--lora-dir folder ...] " +
             "[--set name=text ...] [--snippet-dir folder ...] [--step text ...] " +
-            "[--step-seeds same|continue] --checkpoint file",
+            "[--step-seeds same|continue] [--json] --checkpoint file",
             GenerateCommand.ValueOptions, GenerateCommand.FlagOptions, true,
             (device, line) => GenerateCommand.Run(device!, line)),
     };
