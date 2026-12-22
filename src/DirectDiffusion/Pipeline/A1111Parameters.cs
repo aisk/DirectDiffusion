@@ -45,7 +45,7 @@ public static partial class A1111Parameters
             .Append(Invariant($", CFG scale: {options.Guidance:0.##}"))
             .Append($", Seed: {seed}")
             .Append($", Size: {options.Width}x{options.Height}")
-            .Append($", Model: {Path.GetFileNameWithoutExtension(options.CheckpointPath)}")
+            .Append($", Model: {Quoted(Path.GetFileNameWithoutExtension(options.CheckpointPath))}")
             .Append(NamedComponents(options, family.Components))
             .Append(options.VariationStrength > 0
                 ? Invariant($", Variation seed: {options.VariationSeed}, Variation seed strength: {options.VariationStrength:0.###}")
@@ -72,11 +72,18 @@ public static partial class A1111Parameters
             if (component.ParametersKey is string key
                 && options.ComponentPath(component.Id) is string path)
             {
-                text.Append($", {key}: {Path.GetFileNameWithoutExtension(path)}");
+                text.Append($", {key}: {Quoted(Path.GetFileNameWithoutExtension(path))}");
             }
         }
         return text.ToString();
     }
+
+    /// <summary>A name with a comma or a colon in it goes in quotes, as A1111
+    /// writes one: a reader would end the value there.</summary>
+    private static string Quoted(string name) =>
+        name.AsSpan().IndexOfAny(",:\n") < 0
+            ? name
+            : "\"" + name.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
 
     private static string Invariant(FormattableString text) =>
         text.ToString(CultureInfo.InvariantCulture);
@@ -88,7 +95,8 @@ public static partial class A1111Parameters
     /// null and stays readable under <see cref="ParsedParameters.Settings"/>.</summary>
     public static ParsedParameters? Parse(string text)
     {
-        string[] lines = text.Replace("\r\n", "\n").Split('\n');
+        // A lone return is how a WinUI text box ends its lines.
+        string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         int last = Array.FindLastIndex(lines, line => line.TrimStart().StartsWith("Steps: ", StringComparison.Ordinal));
         if (last < 0)
         {

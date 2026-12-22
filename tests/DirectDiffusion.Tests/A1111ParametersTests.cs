@@ -172,6 +172,25 @@ public class A1111ParametersTests
         Assert.That(A1111Parameters.Parse("a\nSteps: 9, Sampler: Heun")!.Sampler, Is.Null);
     }
 
+    [TestCase("detail, more: v2")]
+    [TestCase("quote\"d, too")]
+    [TestCase("plain_v1.0")]
+    public void ANameSurvivesTheRoundTrip(string name)
+    {
+        string text = A1111Parameters.Format(new GenerationOptions { Prompt = "a cat", CheckpointPath = name + ".safetensors" },
+            1, SdxlFamily.Instance);
+        ParsedParameters parsed = A1111Parameters.Parse(text)!;
+        Assert.That(parsed.Model, Is.EqualTo(name));
+        Assert.That(parsed.ClipSkip, Is.EqualTo(2));
+    }
+
+    [Test]
+    public void LinesMayEndInALoneReturn()
+    {
+        ParsedParameters parsed = A1111Parameters.Parse("a cat\rNegative prompt: lowres\rSteps: 9, Seed: 3")!;
+        Assert.That((parsed.Prompt, parsed.Negative, parsed.Seed), Is.EqualTo(("a cat", "lowres", 3)));
+    }
+
     [Test]
     public void APlainPromptIsNotABlock() =>
         Assert.That(A1111Parameters.Parse("1girl, smile\nNegative prompt: lowres"), Is.Null);
