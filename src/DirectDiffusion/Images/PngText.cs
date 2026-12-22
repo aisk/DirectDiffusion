@@ -1,8 +1,9 @@
+using System.IO.Compression;
 using System.Text;
 
 namespace DirectDiffusion.Images;
 
-/// <summary>Putting a text chunk into an encoded PNG. Every generator writes the
+/// <summary>Putting a text chunk into an encoded PNG, and reading one back. Every generator writes the
 /// settings that made an image into one, under the keyword "parameters", which
 /// is how a picture handed back to a viewer — or to A1111, or to ComfyUI — still
 /// knows its own prompt and seed.</summary>
@@ -39,6 +40,100 @@ public static class PngText
         Array.Copy(chunk, 0, result, afterHeader, chunk.Length);
         Array.Copy(png, afterHeader, result, afterHeader + chunk.Length, png.Length - afterHeader);
         return result;
+    }
+
+    /// <summary>The text stored under <paramref name="keyword"/>, or null when
+    /// the stream is not a PNG or has none. Reads tEXt, iTXt and zTXt, and
+    /// seeks past the pixels, so a large image costs no more than a small one.
+    /// A file that is cut short or damaged reads as having no text.</summary>
+    public static string? Read(Stream png, string keyword)
+    {
+        try
+        {
+            var head = new byte[SignatureLength];
+            png.ReadExactly(head);
+            if (head[1] != 'P' || head[2] != 'N' || head[3] != 'G')
+            {
+                return null;
+            }
+            while (true)
+            {
+                png.ReadExactly(head);
+                int length = BigEndian(head, 0);
+                string type = Encoding.ASCII.GetString(head, 4, 4);
+                if (length < 0 || length > png.Length - png.Position || type == "IEND")
+                {
+                    return null;
+                }
+                if (type is "tEXt" or "iTXt" or "zTXt")
+                {
+                    var body = new byte[length];
+                    png.ReadExactly(body);
+                    if (Text(type, body, keyword) is string text)
+                    {
+                        return text;
+                    }
+                    length = 0;
+                }
+                // The checksum follows the data; a viewer's job, not ours.
+                png.Seek(length + 4L, SeekOrigin.Current);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    private static string? Text(string type, byte[] body, string keyword)
+    {
+        int end = Array.IndexOf(body, (byte)0);
+        if (end < 0 || Encoding.Latin1.GetString(body, 0, end) != keyword)
+        {
+            return null;
+        }
+        int at = end + 1;
+        bool compressed = type == "zTXt";
+        if (type == "tEXt")
+        {
+            return Encoding.Latin1.GetString(body, at, body.Length - at);
+        }
+        if (type == "zTXt")
+        {
+            // One byte for the method, and there is only one.
+            at++;
+        }
+        else
+        {
+            // Compression flag and method, then the language tag and the
+            // translated keyword, each ended by a zero.
+            compressed = at < body.Length && body[at] == 1;
+            at += 2;
+            for (int i = 0; i < 2; i++)
+            {
+                int zero = at <= body.Length ? Array.IndexOf(body, (byte)0, at) : -1;
+                if (zero < 0)
+                {
+                    return null;
+                }
+                at = zero + 1;
+            }
+        }
+        if (at > body.Length)
+        {
+            return null;
+        }
+        byte[] text = body[at..];
+        if (compressed)
+        {
+            using var inflated = new MemoryStream();
+            using (var zlib = new ZLibStream(new MemoryStream(text), CompressionMode.Decompress))
+            {
+                zlib.CopyTo(inflated);
+            }
+            text = inflated.ToArray();
+        }
+        return (type == "zTXt" ? Encoding.Latin1 : Encoding.UTF8).GetString(text);
     }
 
     private static byte[] Chunk(string keyword, string text)

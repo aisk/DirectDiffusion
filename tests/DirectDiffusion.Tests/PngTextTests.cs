@@ -79,4 +79,31 @@ public class PngTextTests
         byte[] tooShort = Signature;
         Assert.That(PngText.Insert(tooShort, "parameters", "x"), Is.SameAs(tooShort));
     }
+
+    [TestCase("1girl\nSteps: 20")]
+    [TestCase("1girl, 初音ミク")]
+    public void WhatIsInsertedReadsBack(string text)
+    {
+        byte[] png = PngText.Insert(PngText.Insert(MinimalPng(), "parameters", text), "other", "x");
+        Assert.That(PngText.Read(new MemoryStream(png), "parameters"), Is.EqualTo(text));
+        Assert.That(PngText.Read(new MemoryStream(png), "missing"), Is.Null);
+        Assert.That(PngText.Read(new MemoryStream(png[..60]), "missing"), Is.Null);
+    }
+
+    [Test]
+    public void ACompressedChunkReadsBack()
+    {
+        using var packed = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(packed, System.IO.Compression.CompressionMode.Compress, true))
+        {
+            zlib.Write("Steps: 20"u8);
+        }
+        var png = new List<byte>(Signature);
+        png.AddRange(Chunk("zTXt", "parameters\0\0"u8.ToArray().Concat(packed.ToArray()).ToArray()));
+        Assert.That(PngText.Read(new MemoryStream(png.ToArray()), "parameters"), Is.EqualTo("Steps: 20"));
+    }
+
+    [Test]
+    public void AStreamThatIsNotAPngHasNoText() =>
+        Assert.That(PngText.Read(new MemoryStream(new byte[] { 0xFF, 0xD8, 1, 2, 3, 4, 5, 6, 7, 8 }), "parameters"), Is.Null);
 }

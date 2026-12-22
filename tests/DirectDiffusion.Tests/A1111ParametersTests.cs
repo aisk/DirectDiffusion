@@ -113,4 +113,66 @@ public class A1111ParametersTests
         Assert.That(A1111Parameters.Format(options with { VariationStrength = 0 }, 1, SdxlFamily.Instance),
             Does.Not.Contain("Variation"));
     }
+
+    [Test]
+    [SetCulture("de-DE")]
+    public void WhatIsWrittenReadsBack()
+    {
+        var options = new GenerationOptions
+        {
+            Prompt = "1girl, smile\nupper body",
+            Negative = "lowres,\nbad hands",
+            Width = 832,
+            Height = 1216,
+            Steps = 15,
+            Guidance = 5.5f,
+            Sampler = SamplerKind.DpmPlusPlus2MSde,
+            Schedule = ScheduleKind.AlignYourSteps,
+            CheckpointPath = @"C:\models\illustriousXL_v1.0.safetensors",
+            Loras = new[] { new LoraSpec(@"C:\loras\watercolor.safetensors", 0.8f) },
+            VariationSeed = 42,
+            VariationStrength = 0.25f,
+            ClipSkip = 1,
+        };
+        ParsedParameters parsed = A1111Parameters.Parse(A1111Parameters.Format(options, 7, SdxlFamily.Instance))!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(parsed.Prompt, Is.EqualTo(options.Prompt));
+            Assert.That(parsed.Negative, Is.EqualTo(options.Negative));
+            Assert.That(parsed.Loras, Is.EqualTo(new[] { new LoraTag("watercolor", 0.8f) }));
+            Assert.That((parsed.Width, parsed.Height, parsed.Steps, parsed.Seed), Is.EqualTo((832, 1216, 15, 7)));
+            Assert.That(parsed.Guidance, Is.EqualTo(5.5f));
+            Assert.That(parsed.Sampler, Is.EqualTo(options.Sampler));
+            Assert.That(parsed.Schedule, Is.EqualTo(options.Schedule));
+            Assert.That(parsed.Model, Is.EqualTo("illustriousXL_v1.0"));
+            Assert.That((parsed.VariationSeed, parsed.VariationStrength), Is.EqualTo((42, 0.25f)));
+            Assert.That(parsed.ClipSkip, Is.EqualTo(1));
+            Assert.That(parsed.Strength, Is.Null);
+        });
+    }
+
+    [Test]
+    public void ReadsWhatOtherProgramsWrite()
+    {
+        ParsedParameters parsed = A1111Parameters.Parse(
+            "a cat\r\nSteps: 30, Sampler: DPM++ 2M Karras, CFG scale: 7, Seed: 4000000000, Size: 512x768, " +
+            "Lora hashes: \"a: 1, b: 2\", Model: some-model")!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(parsed.Prompt, Is.EqualTo("a cat"));
+            Assert.That(parsed.Negative, Is.Empty);
+            Assert.That(parsed.Sampler, Is.EqualTo(SamplerKind.DpmPlusPlus2M));
+            Assert.That(parsed.Schedule, Is.EqualTo(ScheduleKind.Karras));
+            // Past what a seed holds here: not wrapped into another one.
+            Assert.That(parsed.Seed, Is.Null);
+            Assert.That(parsed.Settings["Seed"], Is.EqualTo("4000000000"));
+            Assert.That(parsed.Settings["Lora hashes"], Is.EqualTo("a: 1, b: 2"));
+            Assert.That(parsed.Model, Is.EqualTo("some-model"));
+        });
+        Assert.That(A1111Parameters.Parse("a\nSteps: 9, Sampler: Heun")!.Sampler, Is.Null);
+    }
+
+    [Test]
+    public void APlainPromptIsNotABlock() =>
+        Assert.That(A1111Parameters.Parse("1girl, smile\nNegative prompt: lowres"), Is.Null);
 }
