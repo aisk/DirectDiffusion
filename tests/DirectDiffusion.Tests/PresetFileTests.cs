@@ -50,8 +50,6 @@ public class PresetFileTests
         VariationStrength = 0.15f,
         Strength = 0.4f,
         ClipSkip = 1,
-        Sequence = new[] { "sitting at desk", "standing up", "walking out" },
-        SequenceSeeds = SequenceSeeds.Continue,
     };
 
     /// <summary>Field by field: a record holding a list compares the list by
@@ -61,8 +59,7 @@ public class PresetFileTests
         Assert.That(actual, Is.Not.Null);
         Assert.That(actual!.Loras, Is.EqualTo(expected.Loras));
         Assert.That(actual.Components, Is.EquivalentTo(expected.Components));
-        Assert.That(actual.Sequence, Is.EqualTo(expected.Sequence));
-        Assert.That(actual with { Loras = expected.Loras, Components = expected.Components, Sequence = expected.Sequence },
+        Assert.That(actual with { Loras = expected.Loras, Components = expected.Components },
             Is.EqualTo(expected));
     }
 
@@ -89,8 +86,6 @@ public class PresetFileTests
         Assert.That(preset.Loras, Is.Empty);
         Assert.That(preset.Components, Is.Empty);
         Assert.That(preset.ClipSkip, Is.EqualTo(2), "SDXL's own layer when the field is missing");
-        Assert.That(preset.Sequence, Is.Empty);
-        Assert.That(preset.SequenceSeeds, Is.EqualTo(SequenceSeeds.Same));
     }
 
     [Test]
@@ -116,10 +111,14 @@ public class PresetFileTests
         Assert.That(preset.Components, Is.EquivalentTo(
             new Dictionary<string, string> { ["text_encoder"] = "t.safetensors" }));
         Assert.That(PresetFile.Parse("{ \"Components\": null }")!.Components, Is.Empty);
-        // A blank step is no step.
-        Assert.That(PresetFile.Parse("{ \"Sequence\": [ \"a\", \"\", \"  \", \"b\" ] }")!.Sequence,
-            Is.EqualTo(new[] { "a", "b" }));
-        Assert.That(PresetFile.Parse("{ \"Sequence\": null }")!.Sequence, Is.Empty);
+    }
+
+    [Test]
+    public void AFieldItDoesNotKnowIsPassedOver()
+    {
+        Preset? preset = PresetFile.Parse("{ \"Prompt\": \"cat\", \"Sequence\": [ \"a\" ] }");
+        Assert.That(preset?.Prompt, Is.EqualTo("cat"));
+        Assert.That(PresetFile.Serialize(preset!), Does.Not.Contain("Sequence"));
     }
 
     [TestCase("Portrait / soft light", "Portrait _ soft light.json")]

@@ -11,7 +11,9 @@ namespace DirectDiffusion.Pipeline;
 /// and the LoRAs, the size, the sampler settings, the clip skip, the seed with
 /// its variation and the reference strength travel; the
 /// device, the memory switches and the batch count stay where they are, since
-/// swapping recipes should not swap graphics cards.
+/// swapping recipes should not swap graphics cards. The steps of a sequence
+/// are not part of it either: they say which images to make, not how, and go
+/// with any recipe. The snippets a prompt refers to are only named.
 ///
 /// The model and the LoRAs are kept as paths, which is what this library can
 /// reopen; a preset moved to another machine is matched up by file name
@@ -49,15 +51,6 @@ public sealed record Preset
     public float VariationStrength { get; set; }
     public float Strength { get; set; } = 0.65f;
     public int ClipSkip { get; set; } = GenerationOptions.DefaultClipSkip;
-
-    /// <summary>The sequence: one run of the prompt per entry, with the
-    /// entry put where '{step}' is — see <see cref="PromptTemplate.WithStep"/>.
-    /// Empty is no sequence. The snippets the prompt refers to are not in
-    /// here: they are the library's, and a preset names them as the prompt
-    /// does.</summary>
-    public IReadOnlyList<string> Sequence { get; set; } = Array.Empty<string>();
-
-    public SequenceSeeds SequenceSeeds { get; set; } = SequenceSeeds.Same;
 }
 
 /// <summary>Which seeds each step of a sequence samples with.</summary>
@@ -116,11 +109,6 @@ public static class PresetFile
                 // An entry without a file is not a LoRA to look for.
                 Loras = (preset.Loras ?? Array.Empty<LoraSpec>())
                     .Where(lora => !string.IsNullOrWhiteSpace(lora?.Path))
-                    .ToArray(),
-                // A blank step would run the prompt as it stands, which is
-                // never what a sequence was saved for.
-                Sequence = (preset.Sequence ?? Array.Empty<string>())
-                    .Where(step => !string.IsNullOrWhiteSpace(step))
                     .ToArray(),
             };
         }
