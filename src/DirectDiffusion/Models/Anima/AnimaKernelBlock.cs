@@ -29,7 +29,7 @@ internal sealed class AnimaKernelBlock : KernelLink
     private readonly int _rank;
     private readonly bool _half;
     private readonly float _epsilon;
-    private readonly string[] _reads;
+    private readonly KernelInput _x, _siluTime, _lora, _context, _cos, _sin;
 
     private static readonly string[] Modulations = { "self", "cross", "mlp" };
 
@@ -42,13 +42,18 @@ internal sealed class AnimaKernelBlock : KernelLink
         _heads = heads;
         _half = half;
         _epsilon = epsilon;
-        _reads = new[] { x, SiluTime, lora, context, cos, sin };
 
         HostTensor P(string name) => parameters[$"{prefix}.{name}"];
         _width = P("self_attn.q_proj.weight").Shape[0];
         _contextWidth = P("cross_attn.k_proj.weight").Shape[1];
         _mlpWidth = P("mlp.layer1.weight").Shape[0];
         _rank = P("adaln_modulation_self_attn.1.weight").Shape[0];
+        _x = new KernelInput(x, HostDataType.Float32, (long)tokens * _width);
+        _siluTime = new KernelInput(SiluTime, HostDataType.Float32, _width);
+        _lora = new KernelInput(lora, HostDataType.Float32, 3 * _width);
+        _context = new KernelInput(context, HostDataType.Float32, (long)contextRows * _contextWidth);
+        _cos = new KernelInput(cos, HostDataType.Float32, (long)tokens * (_width / heads / 2));
+        _sin = _cos with { Name = sin };
 
         KernelWeightsBuilder builder = chain.KernelWeights(half);
         foreach (string name in Modulations)
@@ -75,19 +80,19 @@ internal sealed class AnimaKernelBlock : KernelLink
         Weights = chain.Upload(builder);
     }
 
-    public override IReadOnlyList<string> Reads => _reads;
+    public override IReadOnlyList<KernelInput> Reads => new[] { _x, _siluTime, _lora, _context, _cos, _sin };
 
     public override void Run(KernelOps ops, Func<string, DeviceTensor> value)
     {
         int t = _tokens, r = _contextRows, w = _width, h = _heads;
         long e = _half ? 2 : 4;
         HostDataType type = _half ? HostDataType.Float16 : HostDataType.Float32;
-        GpuView x = GpuView.Of(value(_reads[0]));
-        GpuView siluTime = GpuView.Of(value(_reads[1]));
-        GpuView lora = GpuView.Of(value(_reads[2]));
-        GpuView context = GpuView.Of(value(_reads[3]));
-        GpuView cos = GpuView.Of(value(_reads[4]));
-        GpuView sin = GpuView.Of(value(_reads[5]));
+        GpuView x = _x.View(value);
+        GpuView siluTime = _siluTime.View(value);
+        GpuView lora = _lora.View(value);
+        GpuView context = _context.View(value);
+        GpuView cos = _cos.View(value);
+        GpuView sin = _sin.View(value);
 
         using DeviceTensor hiddenRankTensor = ops.Allocate(HostDataType.Float32, 3, _rank);
         using DeviceTensor modulationTensor = ops.Allocate(HostDataType.Float32, 3, 3 * w);

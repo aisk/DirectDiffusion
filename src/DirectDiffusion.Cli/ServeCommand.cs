@@ -432,7 +432,7 @@ internal static class ServeCommand
                 json.WriteNumber("width", run.Width);
                 json.WriteNumber("height", run.Height);
                 json.WriteString("sampler_name", A1111Request.Samplers.First(s => s.Kind == run.Sampler).Name);
-                json.WriteNumber("cfg_scale", run.Guidance);
+                json.WriteNumber("cfg_scale", run.ResolvedGuidance);
                 json.WriteNumber("steps", run.Steps);
                 json.WriteNumber("batch_size", asked.BatchSize);
                 json.WriteNumber("n_iter", asked.Iterations);

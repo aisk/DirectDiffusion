@@ -160,86 +160,127 @@ public static class BackendBenchmark
         timings is not null && new[] { timings.KernelGemm, timings.KernelAttention, timings.DirectMLGemm, timings.DirectMLAttention }
             .All(seconds => double.IsFinite(seconds) && seconds > 0);
 
+    /// <summary>How long one run being measured may take. Windows resets a
+    /// GPU that does not answer for two seconds, and nothing here is split.</summary>
+    private const double RunSeconds = 0.25;
+
+    /// <summary>The rows the first, rough measurement takes: a sixteenth of
+    /// the full size, short on any device that could run a model at all.</summary>
+    internal const int RoughRows = 256;
+
+    /// <summary>The rows to measure over, out of <see cref="BackendTimings.Tokens"/>,
+    /// when <see cref="RoughRows"/> of them took <paramref name="roughSeconds"/>:
+    /// all of them unless that would pass <see cref="RunSeconds"/>, else as
+    /// many, halved, as would not.</summary>
+    internal static int RowsFor(double roughSeconds)
+    {
+        int rows = BackendTimings.Tokens;
+        while (rows > RoughRows && roughSeconds * rows / RoughRows > RunSeconds)
+        {
+            rows /= 2;
+        }
+        return rows;
+    }
+
+    /// <summary>Seconds a run over every row takes, from
+    /// <paramref name="time"/>, which measures one over the rows it is
+    /// given: the work is proportional to them.</summary>
+    private static double FullSize(Func<int, double> time)
+    {
+        int rows = RowsFor(time(RoughRows));
+        return time(rows) * BackendTimings.Tokens / rows;
+    }
+
     private static BackendTimings Measure(DmlDevice device)
     {
         const int tokens = BackendTimings.Tokens, width = BackendTimings.Width;
-        KernelLibrary library = device.Kernels;
+        const int heads = BackendTimings.Heads, columns = heads * BackendTimings.HeadSize;
         // Measured unsplit: the rates that split come from here.
-        library.Rates = null;
+        device.Kernels.Rates = null;
         var random = new Random(1);
-        HostTensor Data(params int[] shape)
+        HostTensor Data(int rows, int extent)
         {
-            var values = new float[shape.Aggregate(1, (product, extent) => product * extent)];
+            var values = new float[rows * extent];
             for (int i = 0; i < values.Length; i++)
             {
                 values[i] = (float)(random.NextDouble() - 0.5);
             }
-            return HostTensor.FromFloats(values, shape).ConvertTo(HostDataType.Float16);
+            return HostTensor.FromFloats(values, rows, extent).ConvertTo(HostDataType.Float16);
         }
 
-        HostTensor weight = Data(width, width);
         var ops = new KernelOps(device);
-        var tensors = new List<DeviceTensor>();
-        DeviceTensor Upload(HostTensor tensor)
-        {
-            DeviceTensor uploaded = ops.Upload(tensor);
-            tensors.Add(uploaded);
-            return uploaded;
-        }
+        void Submit() => device.SubmitKernels("benchmark");
         try
         {
-            GpuView x = GpuView.Of(Upload(Data(1, 1, tokens, width)));
-            GpuView w = GpuView.Of(Upload(weight));
-            GpuView y = GpuView.Of(Upload(Data(tokens, width)));
-            var kernelWeight = new KernelWeight(w, w, false, width, width);
-            double kernelGemm = Time(() => ops.Linear(x, tokens, width, kernelWeight, y, width, half: true),
-                () => device.SubmitKernels("benchmark"));
-
-            int heads = BackendTimings.Heads, columns = heads * BackendTimings.HeadSize;
-            GpuView[] qkv = Enumerable.Range(0, 3)
-                .Select(_ => GpuView.Of(Upload(Data(1, 1, tokens, columns)))).ToArray();
-            GpuView o = GpuView.Of(Upload(Data(tokens, columns)));
-            double kernelAttention = Time(
-                () => ops.Attention(qkv[0], columns, qkv[1], columns, qkv[2], columns, o, columns,
-                    tokens, tokens, heads, heads, half: true),
-                () => device.SubmitKernels("benchmark"));
-
-            double directMLGemm;
-            using (var model = new ModelBuilder(device, HostDataType.Float16))
+            HostTensor weight = Data(width, width), features = Data(tokens, width);
+            double kernelGemm, directMLGemm;
+            using (DeviceTensor input = ops.Upload(features), matrix = ops.Upload(weight),
+                   output = ops.Allocate(HostDataType.Float16, tokens, width))
             {
-                DmlExpression input = model.Placeholder(new[] { 1, 1, tokens, width });
-                model.Compile(new[] { Layers.Linear(model, input, weight) });
-                DeviceTensor bound = tensors[0];
-                directMLGemm = Time(() => Dispose(model.RunOnDevice(bound)), () => { });
+                GpuView x = GpuView.Of(input), w = GpuView.Of(matrix), y = GpuView.Of(output);
+                var kernelWeight = new KernelWeight(w, w, false, width, width);
+                kernelGemm = FullSize(rows => Time(
+                    () => ops.Linear(x, rows, width, kernelWeight, y, width, half: true), Submit));
             }
+            directMLGemm = FullSize(rows => TimeDirectML(device, ops, new[] { features }, rows,
+                (model, inputs) => Layers.Linear(model, inputs[0], weight)));
 
-            double directMLAttention;
-            using (var model = new ModelBuilder(device, HostDataType.Float16))
+            HostTensor queries = Data(tokens, columns), keys = Data(tokens, columns), values = Data(tokens, columns);
+            double kernelAttention, directMLAttention;
+            using (DeviceTensor query = ops.Upload(queries), key = ops.Upload(keys), value = ops.Upload(values),
+                   output = ops.Allocate(HostDataType.Float16, tokens, columns))
             {
-                DmlExpression[] inputs = Enumerable.Range(0, 3)
-                    .Select(_ => model.Placeholder(new[] { 1, 1, tokens, columns })).ToArray();
-                model.Compile(new[]
-                {
-                    DmlOps.MultiheadAttention(inputs[0], inputs[1], inputs[2], heads,
-                        1.0f / MathF.Sqrt(BackendTimings.HeadSize)),
-                });
-                DeviceTensor[] bound = tensors.Skip(3).Take(3).ToArray();
-                directMLAttention = Time(() => Dispose(model.RunOnDevice(bound)), () => { });
+                GpuView q = GpuView.Of(query), k = GpuView.Of(key), v = GpuView.Of(value), y = GpuView.Of(output);
+                kernelAttention = FullSize(rows => Time(
+                    () => ops.Attention(q, columns, k, columns, v, columns, y, columns,
+                        rows, tokens, heads, heads, half: true), Submit));
             }
+            directMLAttention = FullSize(rows => TimeDirectML(device, ops, new[] { queries, keys, values }, rows,
+                (_, inputs) => DmlOps.MultiheadAttention(inputs[0], inputs[1], inputs[2], heads,
+                    1.0f / MathF.Sqrt(BackendTimings.HeadSize))));
 
             return new BackendTimings(kernelGemm, kernelAttention, directMLGemm, directMLAttention);
         }
+        catch
+        {
+            // Whatever was recorded and never submitted goes with it, so that
+            // the buffers can be let go and this failure is the one reported.
+            device.AbandonRecording();
+            throw;
+        }
         finally
         {
-            foreach (DeviceTensor tensor in tensors)
-            {
-                tensor.Dispose();
-            }
             device.ReleasePooledBuffers();
         }
     }
 
-    private static void Dispose(DeviceTensor[] tensors)
+    /// <summary>Seconds DirectML takes for a graph over
+    /// <paramref name="tensors"/>, the first of them cut to
+    /// <paramref name="rows"/> rows.</summary>
+    private static double TimeDirectML(DmlDevice device, KernelOps ops, HostTensor[] tensors, int rows,
+        Func<ModelBuilder, DmlExpression[], DmlExpression> graph)
+    {
+        HostTensor[] cut = tensors.Select((tensor, index) => index == 0 ? tensor.SliceRows(0, rows) : tensor)
+            .Select(tensor => tensor.Reshape(1, 1, tensor.Shape[0], tensor.Shape[1])).ToArray();
+        using var model = new ModelBuilder(device, HostDataType.Float16);
+        model.Compile(new[] { graph(model, cut.Select(tensor => model.Placeholder(tensor.Shape)).ToArray()) });
+        var bound = new List<DeviceTensor>();
+        try
+        {
+            foreach (HostTensor tensor in cut)
+            {
+                bound.Add(ops.Upload(tensor));
+            }
+            DeviceTensor[] inputs = bound.ToArray();
+            return Time(() => Dispose(model.RunOnDevice(inputs)), () => { });
+        }
+        finally
+        {
+            Dispose(bound);
+        }
+    }
+
+    private static void Dispose(IEnumerable<DeviceTensor> tensors)
     {
         foreach (DeviceTensor tensor in tensors)
         {

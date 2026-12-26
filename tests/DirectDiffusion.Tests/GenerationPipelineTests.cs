@@ -318,6 +318,27 @@ public class GenerationPipelineTests
                 .With.Property("Report").Property("Kind").EqualTo(CheckpointInspector.CheckpointKind.VaeOnly));
     }
 
+    /// <summary>A setting left out is the family's own, and one that was
+    /// given is not touched.</summary>
+    [Test]
+    public void WhatIsLeftOutIsTheFamilysOwn()
+    {
+        foreach (IModelFamily family in ModelFamilies.All)
+        {
+            GenerationOptions filled = new GenerationOptions().For(family);
+            Assert.That(filled.Guidance, Is.EqualTo(family.DefaultGuidance), family.Name);
+            Assert.That(filled.Schedule, Is.EqualTo(family.DefaultSchedule), family.Name);
+            Assert.That(filled.DenoiserCompute, Is.EqualTo(family.DefaultCompute), family.Name);
+        }
+        var given = new GenerationOptions
+        {
+            Guidance = 7f, Schedule = ScheduleKind.Karras, DenoiserCompute = ComputePrecision.Float32,
+        };
+        Assert.That(given.For(QwenImageFamily.Instance), Is.EqualTo(given));
+        Assert.That(() => new GenerationOptions().ResolvedCompute,
+            Throws.InvalidOperationException.With.Message.Contains("DenoiserCompute"), "never guessed");
+    }
+
     [Test]
     public void EveryFamilyAnswersItsCapabilities()
     {
@@ -327,10 +348,7 @@ public class GenerationPipelineTests
             Assert.That(family.SupportsSchedule(ScheduleKind.Leading), family.Name);
             Assert.That(family.Name, Is.EqualTo(family.Name.ToLowerInvariant()));
         }
-        Assert.That(SdxlFamily.Instance.SupportsLoras);
-        Assert.That(AnimaFamily.Instance.SupportsLoras);
         Assert.That(AnimaFamily.Instance.SizeAlignment, Is.EqualTo(16));
-        Assert.That(QwenImageFamily.Instance.SupportsLoras);
         Assert.That(SdxlFamily.Instance.SupportsCompute(ComputePrecision.Float32), Is.False);
         Assert.That(AnimaFamily.Instance.SupportsCompute(ComputePrecision.Float32));
         Assert.That(QwenImageFamily.Instance.SupportsCompute(ComputePrecision.Float32));

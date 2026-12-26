@@ -60,8 +60,7 @@ internal static class DenoiseCommand
             CheckpointPath = line.Checkpoint(),
             Components = line.Components(family, parts),
         };
-        options = line.DenoiserMemory(options, family, allowAuto: false);
-        options = line.Loras(options);
+        options = line.Loras(line.DenoiserMemory(options, allowAuto: false)).For(family);
         float sigma = line.Float("--sigma", 0.7f);
         if (!(sigma > 0))
         {
@@ -116,7 +115,7 @@ internal static class DenoiseCommand
         if (context is null)
         {
             Console.WriteLine("Encoding prompt");
-            int branches = family.Guidance.Branches(options.Guidance);
+            int branches = family.Guidance.Branches(options.ResolvedGuidance);
             conditioning = family.Conditioner.Encode(options, branches).CheckedFor(branches);
         }
         else

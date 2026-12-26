@@ -3,7 +3,6 @@ using DirectDiffusion.Graph;
 using DirectDiffusion.Tensors;
 using DirectDiffusion.Weights;
 using DirectDiffusion.Vae;
-using Vortice.DirectML;
 
 namespace DirectDiffusion.Models.Krea2;
 
@@ -32,7 +31,7 @@ namespace DirectDiffusion.Models.Krea2;
 /// The rotary positions are Flux's, which turn adjacent feature pairs; the
 /// query and key projections and their norms are permuted once on the host
 /// so the rotate-half form the graph has does the same thing
-/// (<see cref="PairsToHalves"/>). The key and value heads are repeated
+/// (<see cref="Transformer.PairsToHalves"/>). The key and value heads are repeated
 /// across the query heads that share them before the attention.</summary>
 public sealed class Krea2Dit : ChainDenoiser
 {
@@ -41,9 +40,6 @@ public sealed class Krea2Dit : ChainDenoiser
     private const int HeadDim = Krea2Checkpoint.HeadDim;
     private const float NormEpsilon = 1e-5f;
     private const double RopeTheta = 1000;
-
-    /// <summary>How many rows of queries one attention operator takes at a time.</summary>
-    private const int QueryChunk = 1024;
 
     /// <summary>How many features of a head turn with each rotary axis: the
     /// reference index (always zero here), the row, the column.</summary>
@@ -133,7 +129,7 @@ public sealed class Krea2Dit : ChainDenoiser
     {
         var inputs = new Dictionary<string, HostTensor>
         {
-            [Latent] = ToTokens(latent.ToFloats()),
+            [Latent] = Transformer.Patchify(latent.ToFloats(), LatentChannels, _cellRows, _cellColumns, Patch),
             [Time] = HostTensor.FromFloats(Transformer.Sinusoid((float)(sigma * 1000.0), _timeWidth),
                 1, 1, 1, _timeWidth),
             [Cos] = _cos,
@@ -141,7 +137,7 @@ public sealed class Krea2Dit : ChainDenoiser
             [Krea2Conditioning.ContextName] = conditioning[Krea2Conditioning.ContextName],
             [Krea2Conditioning.KeyLengthName] = conditioning[Krea2Conditioning.KeyLengthName],
         };
-        return FromTokens(Chain.Run(inputs).ToFloats());
+        return Transformer.Unpatchify(Chain.Run(inputs).ToFloats(), LatentChannels, _cellRows, _cellColumns, Patch);
     }
 
     // --- CPU-side pieces -----------------------------------------------------
@@ -156,127 +152,36 @@ public sealed class Krea2Dit : ChainDenoiser
     /// nothing. Returned as [1, tokens, 1, 64] to broadcast over heads.</summary>
     public static (HostTensor Cos, HostTensor Sin) RopeTables(int rows, int columns, int contextRows)
     {
-        int pairs = RopeAxes.Sum() / 2;
-        int imageTokens = rows * columns;
-        int tokens = imageTokens + contextRows;
-        var cos = new float[tokens * pairs];
-        var sin = new float[tokens * pairs];
-        Array.Fill(cos, 1f);
-
-        // In double, as Flux's rope computes the angles before narrowing.
-        var frequencies = new double[pairs];
-        int pair = 0;
-        foreach (int axis in RopeAxes)
+        var positions = new (double, double, double)[rows * columns + contextRows];
+        for (int token = 0; token < rows * columns; token++)
         {
-            for (int k = 0; k < axis / 2; k++)
-            {
-                frequencies[pair++] = 1.0 / Math.Pow(RopeTheta, 2.0 * k / axis);
-            }
+            positions[token] = (0, token / columns, token % columns);
         }
-
-        int rowStart = RopeAxes[0] / 2, columnStart = rowStart + RopeAxes[1] / 2;
-        for (int i = 0; i < rows; i++)
-        {
-            for (int j = 0; j < columns; j++)
-            {
-                int offset = (i * columns + j) * pairs;
-                for (int k = rowStart; k < columnStart; k++)
-                {
-                    cos[offset + k] = (float)Math.Cos(i * frequencies[k]);
-                    sin[offset + k] = (float)Math.Sin(i * frequencies[k]);
-                }
-                for (int k = columnStart; k < pairs; k++)
-                {
-                    cos[offset + k] = (float)Math.Cos(j * frequencies[k]);
-                    sin[offset + k] = (float)Math.Sin(j * frequencies[k]);
-                }
-            }
-        }
-        return (HostTensor.FromFloats(cos, 1, tokens, 1, pairs),
-            HostTensor.FromFloats(sin, 1, tokens, 1, pairs));
+        return Transformer.RopeTables(RopeAxes, RopeTheta, positions);
     }
-
-    /// <summary>[16, H, W] to [tokens, 64]: token (i, j)'s features are its
-    /// 2×2 cells' channels, channel-major then row then column — the
-    /// reference's <c>(c ph pw)</c>.</summary>
-    private HostTensor ToTokens(float[] latent)
-    {
-        int height = _cellRows * Patch, width = _cellColumns * Patch;
-        int features = LatentChannels * Patch * Patch;
-        var tokens = new float[Tokens * features];
-        for (int i = 0; i < _cellRows; i++)
-        {
-            for (int j = 0; j < _cellColumns; j++)
-            {
-                int token = i * _cellColumns + j;
-                for (int c = 0; c < LatentChannels; c++)
-                {
-                    for (int p = 0; p < Patch; p++)
-                    {
-                        for (int q = 0; q < Patch; q++)
-                        {
-                            tokens[token * features + (c * Patch + p) * Patch + q] =
-                                latent[(c * height + i * Patch + p) * width + j * Patch + q];
-                        }
-                    }
-                }
-            }
-        }
-        return HostTensor.FromFloats(tokens, 1, 1, Tokens, features);
-    }
-
-    /// <summary>[tokens, 64] back to [1, 16, H, W].</summary>
-    private HostTensor FromTokens(float[] output)
-    {
-        int height = _cellRows * Patch, width = _cellColumns * Patch;
-        int features = LatentChannels * Patch * Patch;
-        var latent = new float[LatentChannels * height * width];
-        for (int i = 0; i < _cellRows; i++)
-        {
-            for (int j = 0; j < _cellColumns; j++)
-            {
-                int token = i * _cellColumns + j;
-                for (int c = 0; c < LatentChannels; c++)
-                {
-                    for (int p = 0; p < Patch; p++)
-                    {
-                        for (int q = 0; q < Patch; q++)
-                        {
-                            latent[(c * height + i * Patch + p) * width + j * Patch + q] =
-                                output[token * features + (c * Patch + p) * Patch + q];
-                        }
-                    }
-                }
-            }
-        }
-        return HostTensor.FromFloats(latent, 1, LatentChannels, height, width);
-    }
-
-    private static HostTensor PairsToHalves(HostTensor tensor) =>
-        Transformer.PairsToHalves(tensor, HeadDim);
 
     // --- Graph construction ------------------------------------------------
 
     private int SequenceLength => Tokens + _contextRows;
 
-    /// <summary>One of a block's six modulation vectors — the shared
-    /// projection of the time plus the block's own offset — spread over the
-    /// sequence.</summary>
-    private DmlExpression Vector(ModelBuilder model, DmlExpression shared, HostTensor offsets, int index)
-    {
-        DmlExpression own = model.Constant(offsets, new[] { 1, 1, 1, 6 * _width }, Wide);
-        DmlExpression vector = Layers.Slice(shared + own, 3, index * _width, _width);
-        return Layers.Broadcast(vector, new[] { 1u, 1u, (uint)SequenceLength, (uint)_width });
-    }
+    /// <summary>A block's six modulation vectors end to end, for one link:
+    /// the shared projection of the time plus the block's own offsets.</summary>
+    private DmlExpression Vectors(GraphChain chain, HostTensor offsets) =>
+        chain.Get(Modulation) + chain.Current.Constant(offsets, new[] { 1, 1, 1, 6 * _width }, Wide);
+
+    /// <summary>One of <see cref="Vectors"/>, spread over the sequence.</summary>
+    private DmlExpression Vector(DmlExpression vectors, int index) =>
+        Layers.Broadcast(Layers.Slice(vectors, 3, index * _width, _width),
+            new[] { 1u, 1u, (uint)SequenceLength, (uint)_width });
 
     /// <summary>RMSNorm with the stored scale plus one, then (1 + scale) and
     /// shift, at the precision the block computes at.</summary>
     private DmlExpression Modulate(ModelBuilder model, DmlExpression x, HostTensor norm,
         DmlExpression scale, DmlExpression shift) =>
-        Layers.Cast(Layers.RmsNorm(model, x, Transformer.ZeroCentred(norm), NormEpsilon) * (scale + 1.0f) + shift, _compute);
+        Layers.Cast(Layers.RmsNorm(model, x, norm, NormEpsilon) * (scale + 1.0f) + shift, _compute);
 
-    private DmlExpression HeadNorm(ModelBuilder model, DmlExpression x, HostTensor stored, int heads) =>
-        Transformer.HeadNorm(model, x, PairsToHalves(Transformer.ZeroCentred(stored)), heads, HeadDim, NormEpsilon);
+    private DmlExpression HeadNorm(ModelBuilder model, DmlExpression x, HostTensor weight, int heads) =>
+        Transformer.HeadNorm(model, x, weight, heads, HeadDim, NormEpsilon);
 
     /// <summary>[1, 1, N, keyHeads × 128] to [1, 1, N, heads × 128], each key
     /// head repeated for the query heads that share it — the reference's
@@ -299,38 +204,25 @@ public sealed class Krea2Dit : ChainDenoiser
     /// their heads normed and rotated and the gate; then the queries over
     /// every key under the count of real ones, a chunk of rows per link;
     /// then the pieces joined, gated and projected out.</summary>
-    private DmlExpression Attention(GraphChain chain, DmlExpression x,
-        IReadOnlyDictionary<string, HostTensor> parameters, string prefix)
+    private DmlExpression Attention(GraphChain chain, DmlExpression x, Krea2BlockWeights block)
     {
         ModelBuilder model = chain.Current;
         DmlExpression cos = chain.Get(Cos);
         DmlExpression sin = chain.Get(Sin);
-        DmlExpression query = Transformer.Rotate(HeadNorm(model,
-                Layers.Linear(model, x, PairsToHalves(parameters[$"{prefix}.wq.weight"])),
-                parameters[$"{prefix}.qknorm.qnorm.scale"], _heads),
+        DmlExpression query = Transformer.Rotate(
+            HeadNorm(model, Layers.Linear(model, x, block.Query), block.QueryNorm, _heads),
             cos, sin, _heads, HeadDim, _compute);
-        DmlExpression key = Transformer.Rotate(HeadNorm(model,
-                Layers.Linear(model, x, PairsToHalves(parameters[$"{prefix}.wk.weight"])),
-                parameters[$"{prefix}.qknorm.knorm.scale"], _keyHeads),
+        DmlExpression key = Transformer.Rotate(
+            HeadNorm(model, Layers.Linear(model, x, block.Key), block.KeyNorm, _keyHeads),
             cos, sin, _keyHeads, HeadDim, _compute);
         chain.Set(Query, Transformer.Flat(query, _width));
         chain.Set(Key, Repeat(Transformer.Flat(key, _keyHeads * HeadDim)));
-        chain.Set(Value, Repeat(Layers.Linear(model, x, parameters[$"{prefix}.wv.weight"])));
-        chain.Set(Gate, DmlOps.ActivationSigmoid(Layers.Linear(model, x, parameters[$"{prefix}.gate.weight"])));
+        chain.Set(Value, Repeat(Layers.Linear(model, x, block.Value)));
+        chain.Set(Gate, DmlOps.ActivationSigmoid(Layers.Linear(model, x, block.Gate)));
         chain.Cut();
 
-        int length = SequenceLength;
-        var chunks = new List<string>();
-        for (int start = 0; start < length; start += QueryChunk)
-        {
-            int rows = Math.Min(QueryChunk, length - start);
-            string name = $"attended{chunks.Count}";
-            chain.Set(name, Layers.Attend(Layers.Slice(chain.Get(Query), 2, start, rows), chain.Get(Key),
-                chain.Get(Value), _heads, chain.Get(Krea2Conditioning.KeyLengthName),
-                MultiheadAttentionMaskType.KeySequenceLength));
-            chunks.Add(name);
-            chain.Cut();
-        }
+        IReadOnlyList<string> chunks = Transformer.AttendInChunks(chain, Query, Key, Value,
+            Krea2Conditioning.KeyLengthName, _heads, SequenceLength);
 
         model = chain.Current;
         DmlExpression attended = chunks.Count == 1
@@ -345,39 +237,34 @@ public sealed class Krea2Dit : ChainDenoiser
         {
             chain.Drop(name);
         }
-        return Layers.Linear(model, attended, parameters[$"{prefix}.wo.weight"]);
+        return Layers.Linear(model, attended, block.Out);
     }
 
     /// <summary>SwiGLU: SiLU of the gate projection times the up
     /// projection, down to the width.</summary>
-    private static DmlExpression FeedForward(ModelBuilder model, DmlExpression x,
-        IReadOnlyDictionary<string, HostTensor> parameters, string prefix) =>
+    private static DmlExpression FeedForward(ModelBuilder model, DmlExpression x, Krea2BlockWeights block) =>
         Layers.Linear(model,
-            Layers.Silu(Layers.Linear(model, x, parameters[$"{prefix}.gate.weight"]))
-            * Layers.Linear(model, x, parameters[$"{prefix}.up.weight"]),
-            parameters[$"{prefix}.down.weight"]);
+            Layers.Silu(Layers.Linear(model, x, block.MlpGate)) * Layers.Linear(model, x, block.MlpUp),
+            block.MlpDown);
 
     /// <summary>One block, over several links (see <see cref="Attention"/>):
     /// the residual stream and the modulation are read again in the link
     /// that adds the attention back and runs the feed-forward.</summary>
-    private void Block(GraphChain chain, IReadOnlyDictionary<string, HostTensor> parameters, string prefix)
+    private void Block(GraphChain chain, Krea2BlockWeights block)
     {
-        HostTensor offsets = parameters[$"{prefix}.mod.lin"];
         ModelBuilder model = chain.Current;
-        DmlExpression shared = chain.Get(Modulation);
-        DmlExpression normed = Modulate(model, chain.Get(X), parameters[$"{prefix}.prenorm.scale"],
-            Vector(model, shared, offsets, 0), Vector(model, shared, offsets, 1));
-        DmlExpression result = Attention(chain, normed, parameters, $"{prefix}.attn");
+        DmlExpression vectors = Vectors(chain, block.Offsets);
+        DmlExpression normed = Modulate(model, chain.Get(X), block.PreNorm, Vector(vectors, 0), Vector(vectors, 1));
+        DmlExpression result = Attention(chain, normed, block);
 
         model = chain.Current;
-        shared = chain.Get(Modulation);
+        vectors = Vectors(chain, block.Offsets);
         DmlExpression x = chain.Get(X);
-        x += Vector(model, shared, offsets, 2) * Layers.Cast(result, Wide);
+        x += Vector(vectors, 2) * Layers.Cast(result, Wide);
 
-        normed = Modulate(model, x, parameters[$"{prefix}.postnorm.scale"],
-            Vector(model, shared, offsets, 3), Vector(model, shared, offsets, 4));
-        result = FeedForward(model, normed, parameters, $"{prefix}.mlp");
-        x += Vector(model, shared, offsets, 5) * Layers.Cast(result, Wide);
+        normed = Modulate(model, x, block.PostNorm, Vector(vectors, 3), Vector(vectors, 4));
+        result = FeedForward(model, normed, block);
+        x += Vector(vectors, 5) * Layers.Cast(result, Wide);
         chain.Set(X, x);
     }
 
@@ -418,10 +305,10 @@ public sealed class Krea2Dit : ChainDenoiser
             {
                 chain.AddKernels(new Krea2KernelBlock(chain, _compute == Narrow,
                     length, _heads, _keyHeads, NormEpsilon, X, Modulation, Krea2Conditioning.KeyLengthName,
-                    Cos, Sin, parameters, $"blocks.{block}"));
+                    Cos, Sin, new Krea2BlockWeights(parameters, $"blocks.{block}")));
                 continue;
             }
-            Block(chain, parameters, $"blocks.{block}");
+            Block(chain, new Krea2BlockWeights(parameters, $"blocks.{block}"));
             chain.Cut();
         }
 

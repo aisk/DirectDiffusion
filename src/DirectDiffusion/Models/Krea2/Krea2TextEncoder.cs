@@ -1,4 +1,4 @@
-using DirectDiffusion.Text;
+using DirectDiffusion.Pipeline;
 using DirectDiffusion.Text.Qwen;
 using DirectDiffusion.Weights;
 
@@ -9,9 +9,10 @@ namespace DirectDiffusion.Models.Krea2;
 /// language model on the CPU, its stream taken as it enters every third
 /// layer from the second (twelve taps, none through the final norm), the
 /// rows before the prompt dropped, and the taps through the checkpoint's
-/// text fusion (<see cref="Krea2TextFusion"/>) to the model width. All of
-/// it off the mapped files, which stay open for the life of this object.</summary>
-public sealed class Krea2TextEncoder : IDisposable
+/// text fusion (<see cref="Krea2TextFusion"/>) to the model width.</summary>
+public sealed class Krea2TextEncoder(string checkpointPath, string textEncoderPath,
+    IReadOnlyList<LoraSpec>? loras = null)
+    : SplitTextEncoder(new Krea2Weights(checkpointPath, textEncoderPath), loras)
 {
     public const int Width = 2560;
 
@@ -19,58 +20,19 @@ public sealed class Krea2TextEncoder : IDisposable
     /// taps them: hidden_states[2, 5, …, 35].</summary>
     public static readonly int[] TapLayers = { 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35 };
 
-    private readonly Krea2Weights _weights;
-    private readonly TowerWeights _textEncoder;
-    private readonly TowerWeights _fusion;
-    private readonly Qwen2Tokenizer _tokenizer = Qwen2Tokenizer.Shared;
-
-    public Krea2TextEncoder(string checkpointPath, string textEncoderPath,
-        IReadOnlyList<LoraSpec>? loras = null)
+    /// <summary>The transformer's text rows for a prompt, [rows, model
+    /// width]. The trace gets the taps they are fused from,
+    /// [rows, 12 × 2560] as the reference lays them out.</summary>
+    public override float[][] Encode(PromptRequest request, IEncoderTrace? trace = null)
     {
-        _weights = new Krea2Weights(checkpointPath, textEncoderPath);
-        try
-        {
-            _textEncoder = new TowerWeights(_weights.LoadTextEncoder(loras));
-            _fusion = new TowerWeights(_weights.LoadFusion(loras));
-        }
-        catch
-        {
-            _weights.Dispose();
-            throw;
-        }
-    }
-
-    public (int[] Ids, int Drop) Tokenize(string prompt) => Krea2Prompt.Tokenize(prompt, _tokenizer);
-
-    /// <summary>The taps for every token of the template, [ids.Length, 12, 2560].</summary>
-    public float[] Taps(int[] ids) =>
-        Qwen3TextModel.Taps(_textEncoder, ids, Qwen3TextModel.Config.Qwen3Vl_4B, TapLayers);
-
-    /// <summary>The taps of the rows past the first <paramref name="drop"/>.</summary>
-    public static float[] Context(float[] taps, int drop)
-    {
-        int row = TapLayers.Length * Width;
-        var context = new float[taps.Length - drop * row];
-        Array.Copy(taps, drop * row, context, 0, context.Length);
-        return context;
-    }
-
-    /// <summary>The transformer's text rows from a prompt's taps, past the
-    /// dropped rows: [rows, model width].</summary>
-    public float[] Fuse(float[] context) =>
-        Krea2TextFusion.Forward(_fusion, context, context.Length / (TapLayers.Length * Width));
-
-    /// <summary>The transformer's text rows for a prompt.</summary>
-    public float[] Encode(string prompt)
-    {
-        (int[] ids, int drop) = Tokenize(prompt);
-        return Fuse(Context(Taps(ids), drop));
-    }
-
-    public void Dispose()
-    {
-        _textEncoder.Clear();
-        _fusion.Clear();
-        _weights.Dispose();
+        (int[] ids, int drop) = Krea2Prompt.Tokenize(request.Text, Qwen2Tokenizer.Shared);
+        trace?.Tokens($"{drop} before the prompt,", ids);
+        int width = TapLayers.Length * Width, rows = ids.Length - drop;
+        float[] taps = DropRows(
+            Qwen3TextModel.Taps(TextEncoder, ids, Qwen3TextModel.Config.Qwen3Vl_4B, TapLayers), drop, width);
+        trace?.Hidden("taps", taps, width);
+        float[] fused = Krea2TextFusion.Forward(TextSide, taps, rows);
+        trace?.Output("fused", fused, fused.Length / rows);
+        return new[] { fused };
     }
 }

@@ -87,7 +87,7 @@ internal static partial class ShaderCompiler
         }
     }
 
-    private static List<string> Arguments(IReadOnlyList<KeyValuePair<string, string>> defines,
+    internal static List<string> Arguments(IReadOnlyList<KeyValuePair<string, string>> defines,
         string profile, bool sixteenBitTypes)
     {
         var arguments = new List<string>
@@ -107,7 +107,7 @@ internal static partial class ShaderCompiler
     }
 
     private static string? CachePath(List<string> arguments, string source) =>
-        CacheDirectory is string directory ? Path.Combine(directory, Key(arguments, source) + ".dxil") : null;
+        CacheDirectory is string directory ? Path.Combine(directory, Key(CompilerTag(), arguments, source) + ".dxil") : null;
 
     private static byte[]? TryLoad(string path)
     {
@@ -135,10 +135,10 @@ internal static partial class ShaderCompiler
         return null;
     }
 
-    private static string Key(List<string> arguments, string source)
+    internal static string Key(string compiler, List<string> arguments, string source)
     {
         var text = new StringBuilder();
-        text.Append(CompilerTag()).Append('\n');
+        text.Append(compiler).Append('\n');
         text.AppendJoin('\u0001', arguments).Append('\n');
         text.Append(source);
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()));

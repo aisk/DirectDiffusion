@@ -25,7 +25,7 @@ internal sealed class KernelLibrary : IDisposable
     public const int MaxBuffers = 12;
 
     private readonly DmlDevice _device;
-    private readonly ID3D12RootSignature _rootSignature;
+    private readonly ID3D12RootSignature? _rootSignature;
     private readonly Dictionary<string, ComputeKernel> _kernels = new(StringComparer.Ordinal);
 
     /// <summary>Whether this device runs the kernels at all: shader model 6.4
@@ -59,6 +59,10 @@ internal sealed class KernelLibrary : IDisposable
             sixteenBit = waves = false;
         }
         Supported = model >= ShaderModel.Model6_4 && sixteenBit && waves;
+        if (!Supported)
+        {
+            return;
+        }
 
         var parameters = new RootParameter1[1 + MaxBuffers];
         parameters[0] = new RootParameter1(new RootConstants(0, 0, MaxConstants), ShaderVisibility.All);
@@ -72,19 +76,25 @@ internal sealed class KernelLibrary : IDisposable
     }
 
     /// <summary>The kernel <paramref name="file"/> compiled with
-    /// <paramref name="defines"/>.</summary>
+    /// <paramref name="defines"/>. Kept by the defines in the order given,
+    /// which each caller keeps to: this runs for every dispatch recorded.</summary>
     public ComputeKernel Get(string file, params (string Name, object Value)[] defines)
     {
-        var pairs = defines
-            .Select(define => new KeyValuePair<string, string>(define.Name,
-                Convert.ToString(define.Value, System.Globalization.CultureInfo.InvariantCulture)!))
-            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
-            .ToList();
-        string name = file + "[" + string.Join(",", pairs.Select(pair => $"{pair.Key}={pair.Value}")) + "]";
+        string name = file + "[" + string.Join(",",
+            defines.Select(define => FormattableString.Invariant($"{define.Name}={define.Value}"))) + "]";
         if (_kernels.TryGetValue(name, out ComputeKernel? kernel))
         {
             return kernel;
         }
+        if (!Supported)
+        {
+            throw new InvalidOperationException($"{_device.AdapterName} cannot run the kernels");
+        }
+
+        var pairs = defines
+            .Select(define => new KeyValuePair<string, string>(define.Name,
+                Convert.ToString(define.Value, System.Globalization.CultureInfo.InvariantCulture)!))
+            .ToList();
 
         const string profile = "cs_6_4";
         ID3D12PipelineState pipeline;
@@ -136,7 +146,7 @@ internal sealed class KernelLibrary : IDisposable
             addresses[i] = buffers[i].Address;
             _device.AddResident(buffers[i].Resource);
         }
-        _device.RecordKernel(_rootSignature, kernel.Pipeline, constants, addresses, groupsX, groupsY, groupsZ);
+        _device.RecordKernel(_rootSignature!, kernel.Pipeline, constants, addresses, groupsX, groupsY, groupsZ);
     }
 
     public void Dispose()
@@ -146,7 +156,7 @@ internal sealed class KernelLibrary : IDisposable
             kernel.Pipeline.Dispose();
         }
         _kernels.Clear();
-        _rootSignature.Dispose();
+        _rootSignature?.Dispose();
     }
 }
 

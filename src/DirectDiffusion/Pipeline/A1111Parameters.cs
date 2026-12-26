@@ -25,6 +25,7 @@ public static partial class A1111Parameters
     public static string Format(GenerationOptions options, int seed, IModelFamily family,
         string version = "DirectDiffusion")
     {
+        options = options.For(family);
         var text = new StringBuilder(options.Prompt);
         // A1111 applies a LoRA from a tag in the prompt, and that is where
         // every reader looks for which ones an image used — so the prompt
@@ -41,7 +42,7 @@ public static partial class A1111Parameters
         return text
             .Append($"\nSteps: {options.Steps}")
             .Append($", Sampler: {Name(options.Sampler)}")
-            .Append($", Schedule type: {Name(options.Schedule)}")
+            .Append($", Schedule type: {Name(options.ResolvedSchedule)}")
             .Append(Invariant($", CFG scale: {options.Guidance:0.##}"))
             .Append($", Seed: {seed}")
             .Append($", Size: {options.Width}x{options.Height}")

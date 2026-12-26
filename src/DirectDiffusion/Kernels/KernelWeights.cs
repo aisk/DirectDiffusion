@@ -134,6 +134,10 @@ internal sealed class KernelWeightsBuilder
     /// of one width.</summary>
     public void Linear(string name, params Segment[] segments)
     {
+        if (segments.Length == 0)
+        {
+            throw new ArgumentException($"{name}: no matrix to add");
+        }
         int columns = -1, rows = 0;
         foreach (Segment segment in segments)
         {
@@ -188,9 +192,9 @@ internal sealed class KernelWeightsBuilder
 
     private static ulong Align(ulong value) => (value + Alignment - 1) / Alignment * Alignment;
 
-    /// <summary>Upload the block, asking <paramref name="resident"/> with
-    /// its size whether it stays in video memory.</summary>
-    public KernelWeights Upload(DmlDevice device, Func<ulong, bool> resident)
+    /// <summary>Where each weight goes in the block's buffer, in the order
+    /// they were added, and the buffer's size.</summary>
+    internal (Dictionary<string, KernelWeights.Entry> Entries, ulong Size) Layout()
     {
         var entries = new Dictionary<string, KernelWeights.Entry>(StringComparer.Ordinal);
         ulong size = 0;
@@ -214,7 +218,25 @@ internal sealed class KernelWeightsBuilder
                 throw new ArgumentException($"{item.Name} was added twice");
             }
         }
-        size = Align(Math.Max(size, 16));
+        return (entries, Align(Math.Max(size, 16)));
+    }
+
+    /// <summary>The block's bytes as <see cref="Layout"/> places them.</summary>
+    internal unsafe byte[] Image(Dictionary<string, KernelWeights.Entry> entries, ulong size)
+    {
+        var image = new byte[size];
+        fixed (byte* pointer = image)
+        {
+            Write(new UnmanagedImage(pointer, image.Length), entries);
+        }
+        return image;
+    }
+
+    /// <summary>Upload the block, asking <paramref name="resident"/> with
+    /// its size whether it stays in video memory.</summary>
+    public KernelWeights Upload(DmlDevice device, Func<ulong, bool> resident)
+    {
+        (Dictionary<string, KernelWeights.Entry> entries, ulong size) = Layout();
         if (size > int.MaxValue)
         {
             throw new InvalidOperationException($"a block of {size} bytes is too large for one buffer");
@@ -241,15 +263,7 @@ internal sealed class KernelWeightsBuilder
             }
             else
             {
-                var image = new byte[size];
-                unsafe
-                {
-                    fixed (byte* pointer = image)
-                    {
-                        Write(new UnmanagedImage(pointer, image.Length), entries);
-                    }
-                }
-                device.UploadToBuffer(buffer, 0, image, firstUse: true);
+                device.UploadToBuffer(buffer, 0, Image(entries, size), firstUse: true);
             }
         }
         catch

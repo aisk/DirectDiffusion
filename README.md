@@ -31,7 +31,6 @@ The picture above came out of this, with Qwen-Image 2.1.
 using DirectDiffusion.Dml;
 using DirectDiffusion.Models;
 using DirectDiffusion.Pipeline;
-using DirectDiffusion.Sampling;
 
 using var device = new DmlDevice();
 
@@ -52,8 +51,6 @@ var image = ModelFamilies.Generate(device, new GenerationOptions
     Width = 1024,
     Height = 1344,
     Steps = 25,
-    Guidance = 1,
-    Schedule = ScheduleKind.Linspace,
     Seed = 525712554,
     DenoiserAutoBudget = true,
     DenoiserCompute = ComputePrecision.Float32,

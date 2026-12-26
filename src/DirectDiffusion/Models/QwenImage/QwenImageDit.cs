@@ -47,17 +47,13 @@ namespace DirectDiffusion.Models.QwenImage;
 /// The rotary positions are the reference's, which turns adjacent feature
 /// pairs; the query and key projections and their norms are permuted once
 /// on the host so the rotate-half form the graph has does the same thing
-/// (<see cref="PairsToHalves"/>).</summary>
+/// (<see cref="Transformer.PairsToHalves"/>).</summary>
 public sealed class QwenImageDit : ChainDenoiser
 {
     public const int LatentChannels = Wan22Vae.LatentChannels;
     public const int Patch = 1;
     private const float NormEpsilon = 1e-6f;
     private const double RopeTheta = 10000;
-
-    /// <summary>How many image rows one attention operator takes at a
-    /// time (see <see cref="Attention"/>).</summary>
-    private const int QueryChunk = 1024;
 
     /// <summary>How many features of a head turn with each rotary axis:
     /// the text position and the image's frame, the row, the column.</summary>
@@ -151,14 +147,18 @@ public sealed class QwenImageDit : ChainDenoiser
         float[] time = TimeEmbedding(sigma, _timeWidth).Concat(TimeEmbedding(0, _timeWidth)).ToArray();
         var inputs = new Dictionary<string, HostTensor>
         {
-            [Latent] = ToTokens(latent.ToFloats()),
+            [Latent] = Transformer.Patchify(latent.ToFloats(), LatentChannels, _latentHeight, _latentWidth, Patch),
             [Time] = HostTensor.FromFloats(time, 1, 1, 2, _timeWidth),
         };
         foreach (string name in QwenImageConditioning.Names)
         {
-            inputs[name] = conditioning[name];
+            // The kernels mask by the key count alone and take no table.
+            if (!_kernels || name != QwenImageConditioning.TextMaskName)
+            {
+                inputs[name] = conditioning[name];
+            }
         }
-        return FromTokens(Chain.Run(inputs).ToFloats());
+        return Transformer.Unpatchify(Chain.Run(inputs).ToFloats(), LatentChannels, _latentHeight, _latentWidth, Patch);
     }
 
     // --- CPU-side pieces -----------------------------------------------------
@@ -181,88 +181,19 @@ public sealed class QwenImageDit : ChainDenoiser
     public static (HostTensor Cos, HostTensor Sin) RopeTables(int rows, int columns, int textLength,
         int contextRows)
     {
-        int pairs = RopeAxes.Sum() / 2;
         int imageTokens = rows * columns;
-        int tokens = imageTokens + contextRows;
-        var cos = new float[tokens * pairs];
-        var sin = new float[tokens * pairs];
-
-        var frequencies = new double[pairs];
-        int pair = 0;
-        foreach (int axis in RopeAxes)
-        {
-            for (int k = 0; k < axis / 2; k++)
-            {
-                frequencies[pair++] = 1.0 / Math.Pow(RopeTheta, 2.0 * k / axis);
-            }
-        }
-
-        void Fill(int token, double first, double second, double third)
-        {
-            int offset = token * pairs;
-            pair = 0;
-            foreach ((int axis, double position) in new[]
-                     {
-                         (RopeAxes[0], first), (RopeAxes[1], second), (RopeAxes[2], third),
-                     })
-            {
-                for (int k = 0; k < axis / 2; k++, pair++)
-                {
-                    double angle = position * frequencies[pair];
-                    cos[offset + pair] = (float)Math.Cos(angle);
-                    sin[offset + pair] = (float)Math.Sin(angle);
-                }
-            }
-        }
-
+        var positions = new (double, double, double)[imageTokens + contextRows];
         int rowStart = rows - rows / 2, columnStart = columns - columns / 2;
-        for (int i = 0; i < rows; i++)
+        for (int token = 0; token < imageTokens; token++)
         {
-            for (int j = 0; j < columns; j++)
-            {
-                Fill(i * columns + j, textLength, i - rowStart, j - columnStart);
-            }
+            positions[token] = (textLength, token / columns - rowStart, token % columns - columnStart);
         }
         for (int p = 0; p < contextRows; p++)
         {
-            Fill(imageTokens + p, p, p, p);
+            positions[imageTokens + p] = (p, p, p);
         }
-        return (HostTensor.FromFloats(cos, 1, tokens, 1, pairs),
-            HostTensor.FromFloats(sin, 1, tokens, 1, pairs));
+        return Transformer.RopeTables(RopeAxes, RopeTheta, positions);
     }
-
-    /// <summary>[64, H, W] to [tokens, 64]: cell (i, j)'s features are its channels.</summary>
-    private HostTensor ToTokens(float[] latent)
-    {
-        int tokens = Tokens;
-        var features = new float[tokens * LatentChannels];
-        for (int c = 0; c < LatentChannels; c++)
-        {
-            for (int token = 0; token < tokens; token++)
-            {
-                features[token * LatentChannels + c] = latent[c * tokens + token];
-            }
-        }
-        return HostTensor.FromFloats(features, 1, 1, tokens, LatentChannels);
-    }
-
-    /// <summary>[tokens, 64] back to [1, 64, H, W].</summary>
-    private HostTensor FromTokens(float[] output)
-    {
-        int tokens = Tokens;
-        var latent = new float[LatentChannels * tokens];
-        for (int token = 0; token < tokens; token++)
-        {
-            for (int c = 0; c < LatentChannels; c++)
-            {
-                latent[c * tokens + token] = output[token * LatentChannels + c];
-            }
-        }
-        return HostTensor.FromFloats(latent, 1, LatentChannels, _latentHeight, _latentWidth);
-    }
-
-    private HostTensor PairsToHalves(HostTensor tensor) =>
-        Transformer.PairsToHalves(tensor, _headDim);
 
     // --- Graph construction ------------------------------------------------
 
@@ -282,7 +213,7 @@ public sealed class QwenImageDit : ChainDenoiser
     /// mean-variance normalization accumulates a head's sum of squares wider
     /// than half, so no cast is needed around it.</summary>
     private DmlExpression HeadNorm(ModelBuilder model, DmlExpression x, HostTensor weight) =>
-        Transformer.HeadNorm(model, x, PairsToHalves(weight), _heads, _headDim, NormEpsilon);
+        Transformer.HeadNorm(model, x, weight, _heads, _headDim, NormEpsilon);
 
     private DmlExpression Rotate(DmlExpression heads, DmlExpression cos, DmlExpression sin) =>
         Transformer.Rotate(heads, cos, sin, _heads, _headDim, _compute);
@@ -296,35 +227,21 @@ public sealed class QwenImageDit : ChainDenoiser
     /// the sum of its intermediates, not their peak: one link for a whole
     /// block came to 9 GiB at 1024², and the attention's scores over 4096
     /// rows are most of it.</summary>
-    private DmlExpression Attention(GraphChain chain, DmlExpression x,
-        IReadOnlyDictionary<string, HostTensor> parameters, string prefix)
+    private DmlExpression Attention(GraphChain chain, DmlExpression x, QwenImageBlockWeights block)
     {
         ModelBuilder model = chain.Current;
         DmlExpression cos = chain.Get(QwenImageConditioning.CosName);
         DmlExpression sin = chain.Get(QwenImageConditioning.SinName);
-        DmlExpression query = Rotate(HeadNorm(model,
-            Layers.Linear(model, x, PairsToHalves(parameters[$"{prefix}.to_q.weight"])),
-            parameters[$"{prefix}.norm_q.weight"]), cos, sin);
-        DmlExpression key = Rotate(HeadNorm(model,
-            Layers.Linear(model, x, PairsToHalves(parameters[$"{prefix}.to_k.weight"])),
-            parameters[$"{prefix}.norm_k.weight"]), cos, sin);
+        DmlExpression query = Rotate(HeadNorm(model, Layers.Linear(model, x, block.Query), block.QueryNorm), cos, sin);
+        DmlExpression key = Rotate(HeadNorm(model, Layers.Linear(model, x, block.Key), block.KeyNorm), cos, sin);
         chain.Set(Query, Transformer.Flat(query, _width));
         chain.Set(Key, Transformer.Flat(key, _width));
-        chain.Set(Value, Layers.Linear(model, x, parameters[$"{prefix}.to_v.weight"]));
+        chain.Set(Value, Layers.Linear(model, x, block.Value));
         chain.Cut();
 
         int tokens = Tokens;
-        var chunks = new List<string>();
-        for (int start = 0; start < tokens; start += QueryChunk)
-        {
-            int rows = Math.Min(QueryChunk, tokens - start);
-            string name = $"attended{chunks.Count}";
-            chain.Set(name, Layers.Attend(Layers.Slice(chain.Get(Query), 2, start, rows), chain.Get(Key),
-                chain.Get(Value), _heads, chain.Get(QwenImageConditioning.KeyLengthName),
-                MultiheadAttentionMaskType.KeySequenceLength));
-            chunks.Add(name);
-            chain.Cut();
-        }
+        IReadOnlyList<string> chunks = Transformer.AttendInChunks(chain, Query, Key, Value,
+            QwenImageConditioning.KeyLengthName, _heads, tokens);
 
         model = chain.Current;
         DmlExpression text = Layers.Attend(
@@ -344,17 +261,16 @@ public sealed class QwenImageDit : ChainDenoiser
         {
             chain.Drop(name);
         }
-        return Layers.Linear(model, attended, parameters[$"{prefix}.to_out.0.weight"]);
+        return Layers.Linear(model, attended, block.Out);
     }
 
     /// <summary>SwiGLU: SiLU of the gate projection times the up
     /// projection, down to the width — the two projections one matrix when
     /// the file fused them.</summary>
-    private DmlExpression FeedForward(ModelBuilder model, DmlExpression x,
-        IReadOnlyDictionary<string, HostTensor> parameters, string prefix)
+    private DmlExpression FeedForward(ModelBuilder model, DmlExpression x, QwenImageBlockWeights block)
     {
         DmlExpression gate, up;
-        if (parameters.TryGetValue($"{prefix}.{QwenImageCheckpoint.FusedGateUp}", out HostTensor? fused))
+        if (block.FusedGateUp is HostTensor fused)
         {
             DmlExpression both = Layers.Linear(model, x, fused);
             gate = Layers.Slice(both, 3, 0, _mlpWidth);
@@ -362,21 +278,21 @@ public sealed class QwenImageDit : ChainDenoiser
         }
         else
         {
-            gate = Layers.Linear(model, x, parameters[$"{prefix}.{QwenImageCheckpoint.GateProjection}"]);
-            up = Layers.Linear(model, x, parameters[$"{prefix}.{QwenImageCheckpoint.UpProjection}"]);
+            (HostTensor gateWeight, HostTensor upWeight) = block.GateAndUp();
+            gate = Layers.Linear(model, x, gateWeight);
+            up = Layers.Linear(model, x, upWeight);
         }
-        return Layers.Linear(model, Layers.Silu(gate) * up, parameters[$"{prefix}.img_mlp.out.weight"]);
+        return Layers.Linear(model, Layers.Silu(gate) * up, block.MlpDown);
     }
 
     /// <summary>One block, over several links (see <see cref="Attention"/>):
     /// the residual stream and the modulation are read again in the link
     /// that adds the attention back and runs the feed-forward.</summary>
-    private void Block(GraphChain chain, IReadOnlyDictionary<string, HostTensor> parameters,
-        string prefix)
+    private void Block(GraphChain chain, QwenImageBlockWeights block)
     {
         DmlExpression normed = Transformer.Modulate(chain.Get(X), Rows(chain.Get(Modulation), 0),
             NormEpsilon, _compute);
-        DmlExpression result = Attention(chain, normed, parameters, $"{prefix}.attn");
+        DmlExpression result = Attention(chain, normed, block);
 
         ModelBuilder model = chain.Current;
         DmlExpression x = chain.Get(X);
@@ -384,37 +300,10 @@ public sealed class QwenImageDit : ChainDenoiser
         x += Rows(modulation, 1) * Layers.Cast(result, Wide);
 
         normed = Transformer.Modulate(x, Rows(modulation, 2), NormEpsilon, _compute);
-        result = FeedForward(model, normed, parameters, prefix);
+        result = FeedForward(model, normed, block);
         x += Rows(modulation, 3) * Layers.Cast(result, Wide);
 
         chain.Set(X, x);
-    }
-
-    /// <summary>A block on the hand-written kernels
-    /// (<see cref="QwenImageKernelBlock"/>), with the same weights the graph
-    /// block reads, permuted the same way.</summary>
-    private QwenImageKernelBlock KernelBlock(GraphChain chain, IReadOnlyDictionary<string, HostTensor> parameters,
-        string prefix)
-    {
-        HostTensor gate, up;
-        if (parameters.TryGetValue($"{prefix}.{QwenImageCheckpoint.FusedGateUp}", out HostTensor? fused))
-        {
-            gate = fused.SliceRows(0, _mlpWidth);
-            up = fused.SliceRows(_mlpWidth, _mlpWidth);
-        }
-        else
-        {
-            gate = parameters[$"{prefix}.{QwenImageCheckpoint.GateProjection}"];
-            up = parameters[$"{prefix}.{QwenImageCheckpoint.UpProjection}"];
-        }
-        float[] norms = PairsToHalves(parameters[$"{prefix}.attn.norm_q.weight"]).ToFloats()
-            .Concat(PairsToHalves(parameters[$"{prefix}.attn.norm_k.weight"]).ToFloats()).ToArray();
-        return new QwenImageKernelBlock(chain, _compute == Narrow,
-            Tokens, _contextRows, _heads, NormEpsilon,
-            PairsToHalves(parameters[$"{prefix}.attn.to_q.weight"]),
-            PairsToHalves(parameters[$"{prefix}.attn.to_k.weight"]),
-            parameters[$"{prefix}.attn.to_v.weight"], parameters[$"{prefix}.attn.to_out.0.weight"],
-            gate, up, parameters[$"{prefix}.img_mlp.out.weight"], norms);
     }
 
     private void Build(GraphChain chain, IReadOnlyDictionary<string, HostTensor> parameters)
@@ -424,8 +313,11 @@ public sealed class QwenImageDit : ChainDenoiser
         chain.Input(Latent, new[] { 1, 1, tokens, LatentChannels }, Wide);
         chain.Input(Time, new[] { 1, 1, 2, _timeWidth }, Wide);
         chain.Input(QwenImageConditioning.ContextName, new[] { 1, 1, _contextRows, contextWidth }, Wide);
-        chain.Input(QwenImageConditioning.TextMaskName, new[] { 1, 1, _contextRows, _contextRows },
-            HostDataType.Int32);
+        if (!_kernels)
+        {
+            chain.Input(QwenImageConditioning.TextMaskName, new[] { 1, 1, _contextRows, _contextRows },
+                HostDataType.Int32);
+        }
         chain.Input(QwenImageConditioning.KeyLengthName, new[] { 1, 1, 1, 1 }, HostDataType.Int32);
         chain.Input(QwenImageConditioning.CosName, new[] { 1, tokens + _contextRows, 1, _headDim / 2 },
             HostDataType.Float32);
@@ -466,12 +358,15 @@ public sealed class QwenImageDit : ChainDenoiser
 
         for (int block = 0; block < _blocks; block++)
         {
+            var weights = new QwenImageBlockWeights(parameters, $"transformer_blocks.{block}", _headDim);
             if (_kernels)
             {
-                chain.AddKernels(KernelBlock(chain, parameters, $"transformer_blocks.{block}"));
+                chain.AddKernels(new QwenImageKernelBlock(chain, _compute == Narrow,
+                    tokens, _contextRows, _heads, NormEpsilon, X, Modulation, QwenImageConditioning.KeyLengthName,
+                    QwenImageConditioning.CosName, QwenImageConditioning.SinName, weights));
                 continue;
             }
-            Block(chain, parameters, $"transformer_blocks.{block}");
+            Block(chain, weights);
             chain.Cut();
         }
 
@@ -487,7 +382,10 @@ public sealed class QwenImageDit : ChainDenoiser
         chain.Drop(X);
         chain.Drop(Temb);
         chain.Drop(Modulation);
-        chain.Drop(QwenImageConditioning.TextMaskName);
+        if (!_kernels)
+        {
+            chain.Drop(QwenImageConditioning.TextMaskName);
+        }
         chain.Drop(QwenImageConditioning.KeyLengthName);
         chain.Drop(QwenImageConditioning.CosName);
         chain.Drop(QwenImageConditioning.SinName);

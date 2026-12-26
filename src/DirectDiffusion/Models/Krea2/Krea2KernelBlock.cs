@@ -17,7 +17,7 @@ namespace DirectDiffusion.Models.Krea2;
 /// added as the kernels read them.</summary>
 internal sealed class Krea2KernelBlock : KernelLink
 {
-    private const int HeadDim = 128;
+    private const int HeadDim = Krea2Checkpoint.HeadDim;
 
     private readonly int _rows;
     private readonly int _width;
@@ -26,43 +26,41 @@ internal sealed class Krea2KernelBlock : KernelLink
     private readonly int _mlpWidth;
     private readonly bool _half;
     private readonly float _epsilon;
-    private readonly string[] _reads;
+    private readonly KernelInput _x, _modulation, _keyLength, _cos, _sin;
 
     public Krea2KernelBlock(GraphChain chain, bool half,
         int rows, int heads, int keyHeads, float epsilon, string x, string modulation, string keyLength,
-        string cos, string sin, IReadOnlyDictionary<string, HostTensor> parameters, string prefix)
+        string cos, string sin, Krea2BlockWeights block)
     {
         _rows = rows;
         _heads = heads;
         _keyHeads = keyHeads;
         _half = half;
         _epsilon = epsilon;
-        _reads = new[] { x, modulation, keyLength, cos, sin };
-
-        HostTensor P(string name) => parameters[$"{prefix}.{name}"];
-        HostTensor Permuted(string name) => Transformer.PairsToHalves(P(name), HeadDim);
-        _width = P("attn.wo.weight").Shape[0];
-        _mlpWidth = P("mlp.gate.weight").Shape[0];
-
-        // The head norms at the precision the projections come out at, as
-        // the graphs hold them.
-        float[] Norm(string name) => KernelWeightsBuilder.AtPrecision(
-            Transformer.PairsToHalves(Transformer.ZeroCentred(P(name)), HeadDim).ToFloats(), half);
+        _width = block.Out.Shape[0];
+        _mlpWidth = block.MlpGate.Shape[0];
+        _x = new KernelInput(x, HostDataType.Float32, (long)rows * _width);
+        _modulation = new KernelInput(modulation, HostDataType.Float32, 6 * _width);
+        _keyLength = new KernelInput(keyLength, HostDataType.Int32, 1);
+        _cos = new KernelInput(cos, HostDataType.Float32, (long)rows * HeadDim / 2);
+        _sin = _cos with { Name = sin };
 
         KernelWeightsBuilder builder = chain.KernelWeights(half);
-        builder.Linear("qkvg", KernelWeightsBuilder.Stack(Permuted("attn.wq.weight"), Permuted("attn.wk.weight"),
-            P("attn.wv.weight"), P("attn.gate.weight")));
-        builder.Linear("out", P("attn.wo.weight"));
-        builder.Linear("gate_up", KernelWeightsBuilder.InterleaveSwiGlu(P("mlp.gate.weight"), P("mlp.up.weight")));
-        builder.Linear("down", P("mlp.down.weight"));
-        builder.Vector("head_norms", Norm("attn.qknorm.qnorm.scale").Concat(Norm("attn.qknorm.knorm.scale")).ToArray());
-        builder.Vector("prenorm", Transformer.ZeroCentred(P("prenorm.scale")).ToFloats());
-        builder.Vector("postnorm", Transformer.ZeroCentred(P("postnorm.scale")).ToFloats());
-        builder.Vector("offsets", P("mod.lin").ToFloats());
+        builder.Linear("qkvg", KernelWeightsBuilder.Stack(block.Query, block.Key, block.Value, block.Gate));
+        builder.Linear("out", block.Out);
+        builder.Linear("gate_up", KernelWeightsBuilder.InterleaveSwiGlu(block.MlpGate, block.MlpUp));
+        builder.Linear("down", block.MlpDown);
+        // The head norms at the precision the projections come out at, as
+        // the graphs hold them.
+        builder.Vector("head_norms", KernelWeightsBuilder.AtPrecision(
+            block.QueryNorm.ToFloats().Concat(block.KeyNorm.ToFloats()), half));
+        builder.Vector("prenorm", block.PreNorm.ToFloats());
+        builder.Vector("postnorm", block.PostNorm.ToFloats());
+        builder.Vector("offsets", block.Offsets.ToFloats());
         Weights = chain.Upload(builder);
     }
 
-    public override IReadOnlyList<string> Reads => _reads;
+    public override IReadOnlyList<KernelInput> Reads => new[] { _x, _modulation, _keyLength, _cos, _sin };
 
     public override void Run(KernelOps ops, Func<string, DeviceTensor> value)
     {
@@ -70,11 +68,11 @@ internal sealed class Krea2KernelBlock : KernelLink
         int stride = 2 * w + 2 * kv;
         long e = _half ? 2 : 4;
         HostDataType type = _half ? HostDataType.Float16 : HostDataType.Float32;
-        GpuView x = GpuView.Of(value(_reads[0]));
-        GpuView shared = GpuView.Of(value(_reads[1]));
-        GpuView keyLength = GpuView.Of(value(_reads[2]));
-        GpuView cos = GpuView.Of(value(_reads[3]));
-        GpuView sin = GpuView.Of(value(_reads[4]));
+        GpuView x = _x.View(value);
+        GpuView shared = _modulation.View(value);
+        GpuView keyLength = _keyLength.View(value);
+        GpuView cos = _cos.View(value);
+        GpuView sin = _sin.View(value);
 
         using DeviceTensor normedTensor = ops.Allocate(type, n, w);
         using DeviceTensor projectedTensor = ops.Allocate(type, n, stride);

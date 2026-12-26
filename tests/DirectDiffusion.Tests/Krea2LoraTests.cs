@@ -87,7 +87,7 @@ public class Krea2LoraTests
                 .Concat(Pair("lora_unet_txtmlp_1", "lora_down.weight", "lora_up.weight", 10f, 100f)));
         using var weights = new Krea2Weights(_checkpoint, _textEncoder);
         var loras = new[] { new LoraSpec(lora, 1f) };
-        Dictionary<string, HostTensor> fusion = weights.LoadFusion(loras);
+        Dictionary<string, HostTensor> fusion = weights.LoadTextSide(loras);
         Assert.That(fusion[Fusion].ToFloats(), Is.EqualTo(Merged));
         Assert.That(fusion[TextInput].ToFloats(), Is.EqualTo(Merged));
 

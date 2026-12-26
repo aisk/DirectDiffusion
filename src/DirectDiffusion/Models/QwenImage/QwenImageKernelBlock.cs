@@ -25,48 +25,49 @@ internal sealed class QwenImageKernelBlock : KernelLink
     private readonly bool _half;
     private readonly float _epsilon;
 
-    private static readonly string[] Names =
-    {
-        "x", "modulation", QwenImageConditioning.CosName, QwenImageConditioning.SinName,
-        QwenImageConditioning.KeyLengthName,
-    };
+    private readonly KernelInput _x, _modulation, _keyLength, _cos, _sin;
 
-    /// <param name="query">to_q, already permuted for the rotate-half form.</param>
-    /// <param name="norms">norm_q then norm_k (permuted likewise), 256 values.</param>
     public QwenImageKernelBlock(GraphChain chain, bool half,
-        int tokens, int contextRows, int heads, float epsilon,
-        HostTensor query, HostTensor key, HostTensor value, HostTensor output,
-        HostTensor gate, HostTensor up, HostTensor down, float[] norms)
+        int tokens, int contextRows, int heads, float epsilon, string x, string modulation, string keyLength,
+        string cos, string sin, QwenImageBlockWeights block)
     {
+        (HostTensor gate, HostTensor up) = block.GateAndUp();
         _tokens = tokens;
         _contextRows = contextRows;
-        _width = output.Shape[0];
+        _width = block.Out.Shape[0];
         _heads = heads;
         _mlpWidth = gate.Shape[0];
         _half = half;
         _epsilon = epsilon;
+        long rows = tokens + contextRows;
+        _x = new KernelInput(x, HostDataType.Float32, rows * _width);
+        _modulation = new KernelInput(modulation, HostDataType.Float32, 2 * 4 * _width);
+        _keyLength = new KernelInput(keyLength, HostDataType.Int32, 1);
+        _cos = new KernelInput(cos, HostDataType.Float32, rows * (_width / heads / 2));
+        _sin = _cos with { Name = sin };
 
         KernelWeightsBuilder builder = chain.KernelWeights(half);
-        builder.Linear("qkv", KernelWeightsBuilder.Stack(query, key, value));
-        builder.Linear("out", output);
+        builder.Linear("qkv", KernelWeightsBuilder.Stack(block.Query, block.Key, block.Value));
+        builder.Linear("out", block.Out);
         builder.Linear("gate_up", KernelWeightsBuilder.InterleaveSwiGlu(gate, up));
-        builder.Linear("down", down);
-        builder.Vector("norms", KernelWeightsBuilder.AtPrecision(norms, half));
+        builder.Linear("down", block.MlpDown);
+        builder.Vector("norms", KernelWeightsBuilder.AtPrecision(
+            block.QueryNorm.ToFloats().Concat(block.KeyNorm.ToFloats()), half));
         Weights = chain.Upload(builder);
     }
 
-    public override IReadOnlyList<string> Reads => Names;
+    public override IReadOnlyList<KernelInput> Reads => new[] { _x, _modulation, _keyLength, _cos, _sin };
 
     public override void Run(KernelOps ops, Func<string, DeviceTensor> value)
     {
         int t = _tokens, r = _contextRows, n = t + r, w = _width, h = _heads;
         long e = _half ? 2 : 4;
         HostDataType type = _half ? HostDataType.Float16 : HostDataType.Float32;
-        GpuView x = GpuView.Of(value("x"));
-        GpuView modulation = GpuView.Of(value("modulation"));
-        GpuView cos = GpuView.Of(value(QwenImageConditioning.CosName));
-        GpuView sin = GpuView.Of(value(QwenImageConditioning.SinName));
-        GpuView keyLength = GpuView.Of(value(QwenImageConditioning.KeyLengthName));
+        GpuView x = _x.View(value);
+        GpuView modulation = _modulation.View(value);
+        GpuView cos = _cos.View(value);
+        GpuView sin = _sin.View(value);
+        GpuView keyLength = _keyLength.View(value);
 
         using DeviceTensor normedTensor = ops.Allocate(type, n, w);
         using DeviceTensor qkvTensor = ops.Allocate(type, n, 3 * w);

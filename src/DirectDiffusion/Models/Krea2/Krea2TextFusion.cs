@@ -20,6 +20,9 @@ public static class Krea2TextFusion
     private const float NormEpsilon = 1e-5f;
     private const int HeadDim = Krea2Checkpoint.HeadDim;
 
+    /// <summary>How many tokens the blocks across the depths take at a time.</summary>
+    private const int TokenBatch = 64;
+
     /// <summary>The transformer's text rows, [rows, model width], from the
     /// encoder's taps, [rows, depths, width] as <see cref="Text.Qwen.Qwen3TextModel.Taps"/>
     /// lays them out.</summary>
@@ -35,24 +38,28 @@ public static class Krea2TextFusion
         }
 
         // Across the depths: each token's twelve states are a sequence of
-        // their own, attended among themselves.
-        float[] x = (float[])taps.Clone();
-        for (int block = 0; block < 2; block++)
-        {
-            Block(parameters, $"txtfusion.layerwise_blocks.{block}", x, rows, depths, width);
-        }
-
-        // The depths weighted into one state per token.
+        // their own, attended among themselves, then weighted into one. A
+        // token reads no other here, so they go a batch at a time, which
+        // keeps the buffers from growing with the prompt.
         var folded = new float[rows * width];
-        for (int m = 0; m < rows; m++)
+        for (int start = 0; start < rows; start += TokenBatch)
         {
-            for (int d = 0; d < depths; d++)
+            int count = Math.Min(TokenBatch, rows - start);
+            float[] x = taps[(start * depths * width)..((start + count) * depths * width)];
+            for (int block = 0; block < 2; block++)
             {
-                float weight = projector[d];
-                int source = (m * depths + d) * width;
-                for (int i = 0; i < width; i++)
+                Block(parameters, $"txtfusion.layerwise_blocks.{block}", x, count, depths, width);
+            }
+            for (int m = 0; m < count; m++)
+            {
+                for (int d = 0; d < depths; d++)
                 {
-                    folded[m * width + i] += weight * x[source + i];
+                    float weight = projector[d];
+                    int source = (m * depths + d) * width;
+                    for (int i = 0; i < width; i++)
+                    {
+                        folded[(start + m) * width + i] += weight * x[source + i];
+                    }
                 }
             }
         }
@@ -117,28 +124,8 @@ public static class Krea2TextFusion
         CpuMath.RmsNorm(query, rows * heads, HeadDim, Norm("attn.qknorm.qnorm"), query, NormEpsilon);
         CpuMath.RmsNorm(key, rows * keyHeads, HeadDim, Norm("attn.qknorm.knorm"), key, NormEpsilon);
 
-        if (sequences == 1)
-        {
-            CpuMath.Attention(query, key, value, length, length, heads, keyHeads, HeadDim,
-                causal: false, attended);
-        }
-        else
-        {
-            // Each sequence on its own: short ones, so the copies are cheap.
-            Parallel.For(0, sequences, () => (
-                    Query: new float[length * queryWidth], Key: new float[length * keyWidth],
-                    Value: new float[length * keyWidth], Out: new float[length * queryWidth]),
-                (s, _, scratch) =>
-                {
-                    Array.Copy(query, s * length * queryWidth, scratch.Query, 0, scratch.Query.Length);
-                    Array.Copy(key, s * length * keyWidth, scratch.Key, 0, scratch.Key.Length);
-                    Array.Copy(value, s * length * keyWidth, scratch.Value, 0, scratch.Value.Length);
-                    AttendSerial(scratch.Query, scratch.Key, scratch.Value, length, heads, keyHeads,
-                        scratch.Out);
-                    Array.Copy(scratch.Out, 0, attended, s * length * queryWidth, scratch.Out.Length);
-                    return scratch;
-                }, _ => { });
-        }
+        CpuMath.Attention(query, key, value, length, length, heads, keyHeads, HeadDim,
+            causal: false, attended, sequences);
 
         // The output gated by the sigmoid of its own projection.
         for (int i = 0; i < attended.Length; i++)
@@ -159,49 +146,5 @@ public static class Krea2TextFusion
         CpuMath.Multiply(mlpGate, mlpUp, mlpGate.Length);
         CpuMath.Linear(mlpGate, rows, mlpWidth, Weight("mlp.down"), null, normed, width);
         CpuMath.Add(x, normed, x.Length);
-    }
-
-    /// <summary>Unmasked attention over one short sequence on the calling
-    /// thread — <see cref="CpuMath.Attention"/> spreads its rows over the
-    /// pool, which the caller already does by sequence.</summary>
-    private static void AttendSerial(float[] query, float[] key, float[] value, int length, int heads,
-        int keyHeads, float[] y)
-    {
-        int queryWidth = heads * HeadDim;
-        int keyWidth = keyHeads * HeadDim;
-        int group = heads / keyHeads;
-        float scale = 1.0f / MathF.Sqrt(HeadDim);
-        Span<float> scores = stackalloc float[length];
-        for (int head = 0; head < heads; head++)
-        {
-            int keyOffset = head / group * HeadDim;
-            for (int i = 0; i < length; i++)
-            {
-                ReadOnlySpan<float> q = query.AsSpan(i * queryWidth + head * HeadDim, HeadDim);
-                float largest = float.NegativeInfinity;
-                for (int j = 0; j < length; j++)
-                {
-                    scores[j] = CpuMath.Dot(q, key.AsSpan(j * keyWidth + keyOffset, HeadDim)) * scale;
-                    largest = MathF.Max(largest, scores[j]);
-                }
-                float total = 0;
-                for (int j = 0; j < length; j++)
-                {
-                    scores[j] = MathF.Exp(scores[j] - largest);
-                    total += scores[j];
-                }
-                Span<float> target = y.AsSpan(i * queryWidth + head * HeadDim, HeadDim);
-                target.Clear();
-                for (int j = 0; j < length; j++)
-                {
-                    float weight = scores[j] / total;
-                    ReadOnlySpan<float> v = value.AsSpan(j * keyWidth + keyOffset, HeadDim);
-                    for (int d = 0; d < HeadDim; d++)
-                    {
-                        target[d] += weight * v[d];
-                    }
-                }
-            }
-        }
     }
 }

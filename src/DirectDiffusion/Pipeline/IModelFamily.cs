@@ -23,15 +23,17 @@ public interface IModelFamily
     /// <summary>Short and stable: part of a cached denoiser's key.</summary>
     string Name { get; }
 
+    /// <summary>What the model is called, for a sentence.</summary>
+    string Title { get; }
+
     IConditioner Conditioner { get; }
 
     ILatentCodec Codec { get; }
 
     GuidanceStrategy Guidance { get; }
 
-    /// <summary>The guidance scale a front end fills in when a model of this
-    /// family is picked and a command line left without one gets: the one
-    /// the model's own reference runs with. At 1 a family whose
+    /// <summary>The guidance scale a run left without one gets, and a front
+    /// end fills in when a model of this family is picked: the one the model's own reference runs with. At 1 a family whose
     /// <see cref="Guidance"/> can turn off runs one branch and never
     /// encodes the negative prompt, so a default borrowed from another
     /// family costs twice the time for another image.</summary>
@@ -54,9 +56,6 @@ public interface IModelFamily
     /// <see cref="GenerationOptions.DefaultClipSkip"/>.</summary>
     int MaxClipSkip { get; }
 
-    /// <summary>Whether LoRAs can be folded into this family's weights.</summary>
-    bool SupportsLoras { get; }
-
     /// <summary>Whether this family's diffusion model can keep its weights
     /// as <paramref name="weights"/>
     /// (<see cref="GenerationOptions.DenoiserWeights"/>).</summary>
@@ -74,8 +73,7 @@ public interface IModelFamily
     /// the transformers do, SDXL's UNet runs on DirectML only.</summary>
     bool SupportsKernels { get; }
 
-    /// <summary>The precision a front end starts at and a command line left
-    /// without one gets.</summary>
+    /// <summary>The precision a run left without one computes at.</summary>
     ComputePrecision DefaultCompute { get; }
 
     /// <summary>How this family's encoder reads the prompt — as tags with
@@ -93,8 +91,8 @@ public interface IModelFamily
     /// not every model has one.</summary>
     bool SupportsSchedule(ScheduleKind schedule);
 
-    /// <summary>The spacing a front end's "default" stands for and a command
-    /// line left without one gets: the one the model's own reference runs with.
+    /// <summary>The spacing a front end's "default" stands for and a run
+    /// left without one gets: the one the model's own reference runs with.
     /// Not the same for every family — a flow model has to start from pure
     /// noise, sigma 1, which SDXL's leading spacing stops short of.</summary>
     ScheduleKind DefaultSchedule { get; }
@@ -131,14 +129,6 @@ public interface IModelFamily
     /// because a flow model may set its shift from the image's size. Called
     /// after the options have passed every other check.</summary>
     ModelSampling Sampling(CheckpointInspector.CheckpointReport report, GenerationOptions options);
-
-    /// <summary>Refuse a run the family's files cannot finish, before
-    /// anything is loaded. The pipeline has already checked everything the
-    /// families share — the sizes, the step count, that the files exist and
-    /// are the parts they were given as, that the options apply to this
-    /// family — so what is left is the family's own: a LoRA that is not one,
-    /// say.</summary>
-    void Validate(GenerationOptions options);
 
     /// <summary>Build the diffusion model for this run: its size, its
     /// conditioning's shape, and the options' memory choices, with

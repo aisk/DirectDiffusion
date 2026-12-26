@@ -199,29 +199,34 @@ public static class CpuMath
     /// one. Fewer key heads than query heads is grouped-query attention:
     /// query head h reads key head h / (queryHeads / keyHeads). Query is
     /// laid out [rows, queryHeads × dim], key and value [keyRows, keyHeads ×
-    /// dim], the output like the query.</summary>
+    /// dim], the output like the query. More than one of
+    /// <paramref name="sequences"/> is a batch laid end to end, each query
+    /// attending within its own.</summary>
     public static void Attention(float[] query, float[] key, float[] value, int rows,
-        int keyRows, int queryHeads, int keyHeads, int dim, bool causal, float[] y)
+        int keyRows, int queryHeads, int keyHeads, int dim, bool causal, float[] y,
+        int sequences = 1)
     {
         int queryWidth = queryHeads * dim;
         int keyWidth = keyHeads * dim;
         int group = queryHeads / keyHeads;
         float scale = 1.0f / MathF.Sqrt(dim);
 
-        Parallel.For(0, queryHeads * rows, work =>
+        Parallel.For(0, sequences * queryHeads * rows, work =>
         {
-            int head = work / rows;
+            int sequence = work / (queryHeads * rows);
+            int head = work / rows % queryHeads;
             int i = work % rows;
+            int firstQuery = sequence * rows, firstKey = sequence * keyRows;
             int queryOffset = head * dim;
             int keyOffset = head / group * dim;
             int visible = causal ? Math.Min(i + 1, keyRows) : keyRows;
             Span<float> scores = visible <= 4096 ? stackalloc float[visible] : new float[visible];
 
-            ReadOnlySpan<float> q = query.AsSpan(i * queryWidth + queryOffset, dim);
+            ReadOnlySpan<float> q = query.AsSpan((firstQuery + i) * queryWidth + queryOffset, dim);
             float largest = float.NegativeInfinity;
             for (int j = 0; j < visible; j++)
             {
-                float score = Dot(q, key.AsSpan(j * keyWidth + keyOffset, dim)) * scale;
+                float score = Dot(q, key.AsSpan((firstKey + j) * keyWidth + keyOffset, dim)) * scale;
                 scores[j] = score;
                 largest = MathF.Max(largest, score);
             }
@@ -233,12 +238,12 @@ public static class CpuMath
             }
             float normalize = 1.0f / total;
 
-            Span<float> target = y.AsSpan(i * queryWidth + queryOffset, dim);
+            Span<float> target = y.AsSpan((firstQuery + i) * queryWidth + queryOffset, dim);
             target.Clear();
             for (int j = 0; j < visible; j++)
             {
                 float weight = scores[j] * normalize;
-                ReadOnlySpan<float> v = value.AsSpan(j * keyWidth + keyOffset, dim);
+                ReadOnlySpan<float> v = value.AsSpan((firstKey + j) * keyWidth + keyOffset, dim);
                 for (int d = 0; d < dim; d++)
                 {
                     target[d] += weight * v[d];

@@ -35,6 +35,8 @@ public sealed class SdxlFamily : IModelFamily
 
     public string Name => "sdxl";
 
+    public string Title => "SDXL";
+
     public IConditioner Conditioner { get; } = new SdxlConditioner();
 
     public ILatentCodec Codec { get; } = new SdxlLatentCodec();
@@ -55,8 +57,6 @@ public sealed class SdxlFamily : IModelFamily
         && report.UnsupportedDataType is null;
 
     public int MaxClipSkip => ClipTextEncoder.MaxClipSkip;
-
-    public bool SupportsLoras => true;
 
     public bool SupportsWeights(WeightStorage weights) => weights != WeightStorage.W8A8;
 
@@ -128,11 +128,6 @@ public sealed class SdxlFamily : IModelFamily
         report.ZeroTerminalSnr ? ZeroTerminalSnrLevels : VpScaledLinearSchedule.Sdxl,
         report.VelocityPrediction ? VelocityPrediction.Instance : EpsilonPrediction.Instance);
 
-    /// <summary>Nothing beyond what the pipeline checks for every family.</summary>
-    public void Validate(GenerationOptions options)
-    {
-    }
-
     public IDenoiser BuildDenoiser(DmlDevice device, GenerationOptions options,
         Conditioning conditioning, ulong? residentBudget, CancellationToken cancellation)
     {
@@ -141,11 +136,9 @@ public sealed class SdxlFamily : IModelFamily
         using var checkpoint = new SdxlWeights(options.CheckpointPath);
         using LazyWeights parameters = checkpoint.LoadUnet(options.Loras);
         cancellation.ThrowIfCancellationRequested();
-        var unet = new UNetModel(device, parameters, options.Height, options.Width,
+        return new UNetModel(device, parameters, options.Height, options.Width,
             ((SdxlConditioning)conditioning).Tokens, residentBudget: residentBudget,
             int8Weights: options.DenoiserWeights == WeightStorage.Int8);
-        parameters.Dispose();
-        return unet;
     }
 
     public void ReadDenoiserWeights(string checkpointPath, Action<LazyWeights> read)

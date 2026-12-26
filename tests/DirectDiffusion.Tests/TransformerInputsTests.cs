@@ -172,7 +172,8 @@ public class TransformerInputsTests
         using var folder = new TempFolder();
         var files = new FakeSafetensors(folder);
         string qwenImage = files.Write("qwen21", FakeSafetensors.QwenImageDit());
-        var options = new GenerationOptions { Width = 32, Height = 32, CheckpointPath = qwenImage };
+        var options = new GenerationOptions { Width = 32, Height = 32, CheckpointPath = qwenImage }
+            .For(QwenImageFamily.Instance);
 
         Assert.That(SdxlFamily.Instance.Conditioner.TakesContextRows, Is.False);
         Assert.That(() => SdxlFamily.Instance.Conditioner.FromContextRows(options, new float[4]),
@@ -203,7 +204,7 @@ public class TransformerInputsTests
     [Test]
     public void TheBranchCountIsCheckedAgainstTheGuidance()
     {
-        var one = new AnimaConditioning(new[] { HostTensor.FromFloats(new float[4], 1, 1, 1, 4) }, 1);
+        var one = new AnimaConditioning(new[] { new float[4] }, width: 4, rows: 1);
         Assert.That(one.CheckedFor(1), Is.SameAs(one));
         Assert.That(() => one.CheckedFor(2), Throws.InvalidOperationException.With.Message.Contains("1 branches"));
         Assert.That(() => one.CheckedFor(3), Throws.InstanceOf<ArgumentOutOfRangeException>());

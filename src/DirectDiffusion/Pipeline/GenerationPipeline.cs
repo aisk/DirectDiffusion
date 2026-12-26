@@ -79,6 +79,7 @@ public sealed class GenerationPipeline
         {
             throw new ArgumentException("at least one seed", nameof(seeds));
         }
+        options = options.For(_family);
         ModelSampling sampling = Prepare(options);
 
         var stopwatch = Stopwatch.StartNew();
@@ -134,16 +135,17 @@ public sealed class GenerationPipeline
     /// loaded, checked, and the sampling the run will use. What every family
     /// shares is checked here — the sizes and the step count, that the files
     /// exist and are what they were given as, that every option applies to
-    /// this family — and the family adds its own. Throws on the first
+    /// this family. Throws on the first
     /// problem, so a run that cannot finish never starts: a missing VAE
     /// would otherwise surface only after every image had been sampled.</summary>
     public ModelSampling Prepare(GenerationOptions options, PipelineParts parts = PipelineParts.All)
     {
+        options = options.For(_family);
         if (options.Steps < 1)
         {
             throw new ArgumentException("steps must be at least 1");
         }
-        if (!float.IsFinite(options.Guidance))
+        if (!float.IsFinite(options.ResolvedGuidance))
         {
             throw new ArgumentException("the guidance scale must be a number");
         }
@@ -170,15 +172,14 @@ public sealed class GenerationPipeline
         {
             throw new ArgumentException("the variation strength must be between 0 and 1");
         }
-        if (!_family.SupportsSchedule(options.Schedule))
+        if (!_family.SupportsSchedule(options.ResolvedSchedule))
         {
             throw new ArgumentException(
                 $"{options.Schedule} has no table for {_family.Name}; pick another schedule");
         }
 
         // The options a family may not have: clip skip where the text side
-        // has one layer to read, LoRAs where nothing merges them, a weight
-        // storage or a compute precision its model is not built for.
+        // has one layer to read, a weight storage or a compute precision its model is not built for.
         if (_family.MaxClipSkip == 0)
         {
             if (options.ClipSkip != GenerationOptions.DefaultClipSkip)
@@ -191,10 +192,6 @@ public sealed class GenerationPipeline
         {
             throw new ArgumentException(
                 $"clip skip must be between 1 and {_family.MaxClipSkip}");
-        }
-        if (!_family.SupportsLoras && options.Loras.Count > 0)
-        {
-            throw new ArgumentException($"LoRAs are not supported for {_family.Name}");
         }
         if (!_family.SupportsWeights(options.DenoiserWeights))
         {
@@ -218,10 +215,10 @@ public sealed class GenerationPipeline
                 throw new ArgumentException("w8a8 weights compute at fp16 only");
             }
         }
-        if (!_family.SupportsCompute(options.DenoiserCompute))
+        if (!_family.SupportsCompute(options.ResolvedCompute))
         {
             throw new ArgumentException(
-                $"{_family.Name} cannot compute at {options.DenoiserCompute.Label()}; it computes at " +
+                $"{_family.Name} cannot compute at {options.ResolvedCompute.Label()}; it computes at " +
                 string.Join(" or ", Enum.GetValues<ComputePrecision>()
                     .Where(_family.SupportsCompute).Select(compute => compute.Label())));
         }
@@ -307,8 +304,6 @@ public sealed class GenerationPipeline
             }
         }
 
-        _family.Validate(options);
-
         ModelSampling sampling = _family.Sampling(report, options);
         if (options.Schedule == ScheduleKind.AlignYourSteps
             && sampling.Levels.AlignedNoiseLevels is null)
@@ -333,7 +328,7 @@ public sealed class GenerationPipeline
         Reporter report, CancellationToken cancellation)
     {
         IConditioner conditioner = _family.Conditioner;
-        int branches = _family.Guidance.Branches(options.Guidance);
+        int branches = _family.Guidance.Branches(options.ResolvedGuidance);
         IReadOnlyList<PromptRequest> requests = conditioner.Requests(options, branches);
         string stamp = prompts is null ? "" : PromptCache.EncoderStamp(_family, options);
         var encoded = new float[requests.Count][][];
@@ -442,7 +437,7 @@ public sealed class GenerationPipeline
     public IDenoiser BuildDenoiser(DmlDevice device, GenerationOptions options,
         Conditioning conditioning, CancellationToken cancellation)
     {
-        options = options with { DenoiserBackend = ResolveBackend(device, options) };
+        options = options.For(_family) with { DenoiserBackend = ResolveBackend(device, options) };
         device.Sample($"denoiser backend: {options.DenoiserBackend.Label()}");
         ulong? budget = options.DenoiserResidentBytes;
         if (budget is null && options.DenoiserAutoBudget)
@@ -496,29 +491,11 @@ public sealed class GenerationPipeline
         // not match: the old graphs and their replacement do not fit at once.
         IDenoiser? cached = cache?.Borrow(device, key);
         IDenoiser denoiser;
-        if (cached is not null && options.DenoiserResidentBytes is ulong budget &&
-            budget < cached.ResidentBytes)
+        if (cached is not null && DenoiserCache.Misfit(cached, options) is string misfit)
         {
-            // The budget is not part of the key, because a model built under a
-            // looser one is still right under any budget it fits. One that no
-            // longer fits an explicit budget is rebuilt; where its weights
-            // live was fixed when they were uploaded. An automatic budget
-            // never rebuilds: the cached model fit the card when it was built,
-            // and it is the largest thing this process holds.
             cached.Dispose();
             cached = null;
-            device.Sample("denoiser released: over the new budget");
-        }
-        else if (cached is not null && cached.StreamedBytes > 0 &&
-                 options.DenoiserResidentBytes is null && !options.DenoiserAutoBudget)
-        {
-            // No budget at all asks for every weight in video memory, which a
-            // model built under a budget that streamed some of them is not:
-            // reusing it would keep a run that switched low-VRAM mode off
-            // crossing the bus at every step.
-            cached.Dispose();
-            cached = null;
-            device.Sample("denoiser released: streamed, now wanted resident");
+            device.Sample($"denoiser released: {misfit}");
         }
         if (cached is not null)
         {
@@ -597,7 +574,7 @@ public sealed class GenerationPipeline
         // an ancestral sampler puts back along the way.
         var noise = new GaussianGenerator(seed);
         SigmaScheduler scheduler = SigmaScheduler.Create(
-            options.Sampler, noise, options.Schedule, sampling);
+            options.Sampler, noise, options.ResolvedSchedule, sampling);
         scheduler.SetTimesteps(options.Steps);
 
         float[] latents = noise.Fill(latentLength);
@@ -627,7 +604,7 @@ public sealed class GenerationPipeline
             latents = sampling.Prediction.NoiseReference(reference, latents, scheduler.Sigmas[0]);
         }
 
-        var predictions = new float[guidance.Branches(options.Guidance)][];
+        var predictions = new float[guidance.Branches(options.ResolvedGuidance)][];
         for (int step = 0; step < scheduler.StepCount; step++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -655,7 +632,7 @@ public sealed class GenerationPipeline
                 predictions[branch] = denoiser.Predict(latentTensor, timestep,
                     scheduler.Sigmas[step], conditioning.Branch(branch)).ToFloats();
             }
-            float[] prediction = guidance.Combine(predictions, options.Guidance);
+            float[] prediction = guidance.Combine(predictions, options.ResolvedGuidance);
 
             // Taken before the step, from the same prediction it is
             // about to apply: this is where the model says the image is

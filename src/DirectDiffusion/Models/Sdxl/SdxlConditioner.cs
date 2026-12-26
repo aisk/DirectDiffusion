@@ -84,9 +84,11 @@ public sealed class SdxlConditioner : IConditioner
 
     private sealed class Encoder(SdxlTextEncoders encoders) : IPromptEncoder
     {
-        public float[][] Encode(PromptRequest request)
+        public float[][] Encode(PromptRequest request, IEncoderTrace? trace = null)
         {
             (float[] embeds, float[] pooled) = encoders.Encode(request.Text, request.Length);
+            trace?.Output("embeds", embeds, UNetModel.ContextWidth);
+            trace?.Output("pooled", pooled, pooled.Length);
             return new[] { embeds, pooled };
         }
 

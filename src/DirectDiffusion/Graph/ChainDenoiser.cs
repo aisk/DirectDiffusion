@@ -16,7 +16,7 @@ public sealed record ChainSettings(ulong? ResidentBudget = null, bool Int8Weight
     /// resolved (<see cref="GenerationPipeline.ResolveBackend"/>).</summary>
     public static ChainSettings For(GenerationOptions options, ulong? residentBudget) => options.DenoiserBackend == DenoiserBackend.Auto
         ? throw new ArgumentException("resolve the backend before building", nameof(options))
-        : new(residentBudget, options.Int8Weights, options.DenoiserCompute == ComputePrecision.Float16,
+        : new(residentBudget, options.Int8Weights, options.ResolvedCompute == ComputePrecision.Float16,
             options.DenoiserBackend == DenoiserBackend.Kernels, options.DenoiserWeights == WeightStorage.W8A8);
 }
 

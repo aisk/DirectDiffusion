@@ -128,7 +128,8 @@ public sealed class AnimaDit : ChainDenoiser
     {
         HostTensor output = Chain.Run(new Dictionary<string, HostTensor>
         {
-            [Patches] = Patchify(latent.ToFloats()),
+            [Patches] = Transformer.Patchify(latent.ToFloats(), LatentChannels,
+                _latentHeight / Patch, _latentWidth / Patch, Patch),
             [Time] = HostTensor.FromFloats(Transformer.Sinusoid((float)sigma, _width), 1, 1, 1, _width),
             [Context] = conditioning[AnimaConditioning.ContextName],
             [Cos] = _cos,
@@ -190,38 +191,9 @@ public sealed class AnimaDit : ChainDenoiser
             HostTensor.FromFloats(sin, 1, tokens, 1, pairs));
     }
 
-    /// <summary>[16, H, W] to [tokens, 64]: patch (i, j)'s feature c·4 + m·2
-    /// + n is channel c at row 2i + m, column 2j + n — the order the
-    /// embedding's columns were trained in.</summary>
-    private HostTensor Patchify(float[] latent)
-    {
-        int rows = _latentHeight / Patch, columns = _latentWidth / Patch;
-        int features = LatentChannels * Patch * Patch;
-        var patches = new float[rows * columns * features];
-        int plane = _latentHeight * _latentWidth;
-        for (int i = 0; i < rows; i++)
-        {
-            for (int j = 0; j < columns; j++)
-            {
-                int token = (i * columns + j) * features;
-                for (int c = 0; c < LatentChannels; c++)
-                {
-                    for (int m = 0; m < Patch; m++)
-                    {
-                        for (int n = 0; n < Patch; n++)
-                        {
-                            patches[token + c * Patch * Patch + m * Patch + n] =
-                                latent[c * plane + (i * Patch + m) * _latentWidth + j * Patch + n];
-                        }
-                    }
-                }
-            }
-        }
-        return HostTensor.FromFloats(patches, 1, 1, rows * columns, features);
-    }
-
     /// <summary>[tokens, 64] back to [1, 16, H, W]: the final layer's feature
-    /// p1·32 + p2·16 + c is channel c at row 2i + p1, column 2j + p2.</summary>
+    /// p1·32 + p2·16 + c is channel c at row 2i + p1, column 2j + p2 — not
+    /// the order <see cref="Transformer.Patchify"/> takes them in.</summary>
     private HostTensor Unpatchify(float[] output)
     {
         int rows = _latentHeight / Patch, columns = _latentWidth / Patch;

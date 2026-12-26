@@ -14,7 +14,11 @@ public sealed record GenerationOptions
     public int Width { get; init; } = 1024;
     public int Height { get; init; } = 1024;
     public int Steps { get; init; } = 20;
-    public float Guidance { get; init; } = 5.0f;
+
+    /// <summary>The classifier-free guidance scale; the family's own
+    /// (<see cref="IModelFamily.DefaultGuidance"/>) when null.</summary>
+    public float? Guidance { get; init; }
+
     public int Seed { get; init; }
 
     /// <summary>A second seed whose noise the starting noise is turned
@@ -32,7 +36,10 @@ public sealed record GenerationOptions
     public float VariationStrength { get; init; }
 
     public SamplerKind Sampler { get; init; } = SamplerKind.Euler;
-    public ScheduleKind Schedule { get; init; } = ScheduleKind.Leading;
+
+    /// <summary>How the noise levels are spaced; the family's own
+    /// (<see cref="IModelFamily.DefaultSchedule"/>) when null.</summary>
+    public ScheduleKind? Schedule { get; init; }
 
     /// <summary>The checkpoint: a single-file LDM checkpoint holding all
     /// four of SDXL's models, or the transformer of a family that keeps its
@@ -66,9 +73,7 @@ public sealed record GenerationOptions
     /// text towers for this run, in order, each at its own weight. Folded on
     /// the CPU as the weights are read, so they cost a few seconds of
     /// loading and nothing per step — and a cached denoiser is only reused
-    /// by a run with the same set at the same weights. A family that cannot
-    /// fold them (<see cref="IModelFamily.SupportsLoras"/>) refuses a run
-    /// that names any.</summary>
+    /// by a run with the same set at the same weights.</summary>
     public IReadOnlyList<LoraSpec> Loras { get; init; } = Array.Empty<LoraSpec>();
 
     /// <summary>Run the VAE in overlapping tiles — the decoder on every
@@ -115,8 +120,9 @@ public sealed record GenerationOptions
     /// from <see cref="ComputePrecision.Float32"/>, which is what the
     /// reference implementations compute at. SDXL's UNet computes at half
     /// precision throughout and has no other. A family refuses a precision
-    /// it does not have (<see cref="IModelFamily.SupportsCompute"/>).</summary>
-    public ComputePrecision DenoiserCompute { get; init; } = ComputePrecision.Float16;
+    /// it does not have (<see cref="IModelFamily.SupportsCompute"/>), and
+    /// null is the family's own (<see cref="IModelFamily.DefaultCompute"/>).</summary>
+    public ComputePrecision? DenoiserCompute { get; init; }
 
     /// <summary>What runs the diffusion model's blocks: DirectML's graphs,
     /// or the hand-written compute kernels, which compute the same things
@@ -147,6 +153,26 @@ public sealed record GenerationOptions
     /// reference survive but its composition; around 0.3 keeps it and
     /// changes the rendering. Ignored without a reference.</summary>
     public float Strength { get; init; } = 0.65f;
+
+    /// <summary>These options with every setting left to the family filled
+    /// in with its own; one that was given stays. The pipeline does this
+    /// itself. A caller that shows or records what will run, or that hands
+    /// the options to a family's parts directly, does it first.</summary>
+    public GenerationOptions For(IModelFamily family) => this with
+    {
+        Guidance = Guidance ?? family.DefaultGuidance,
+        Schedule = Schedule ?? family.DefaultSchedule,
+        DenoiserCompute = DenoiserCompute ?? family.DefaultCompute,
+    };
+
+    // The three as what runs reads them: asking for one before the family has
+    // filled it in is a mistake in the caller, not a default to guess.
+    internal float ResolvedGuidance => Guidance ?? throw Unresolved(nameof(Guidance));
+    internal ScheduleKind ResolvedSchedule => Schedule ?? throw Unresolved(nameof(Schedule));
+    internal ComputePrecision ResolvedCompute => DenoiserCompute ?? throw Unresolved(nameof(DenoiserCompute));
+
+    private static InvalidOperationException Unresolved(string name) =>
+        new($"{name} is left to the family; fill the options in with {nameof(For)} first");
 }
 
 /// <summary>What a diffusion model's large weight matrices are stored as

@@ -12,7 +12,7 @@ namespace DirectDiffusion.Dml;
 /// Tensors can stay on the GPU between calls (<see cref="DeviceTensor"/>), so a
 /// chain of graphs pays the wait between links but not a trip through host
 /// memory.</summary>
-public sealed unsafe class DmlDevice : IDisposable
+public sealed unsafe partial class DmlDevice : IDisposable
 {
     // DML_MINIMUM_BUFFER_TENSOR_ALIGNMENT.
     private const ulong TensorAlignment = 16;
@@ -43,14 +43,6 @@ public sealed unsafe class DmlDevice : IDisposable
     private readonly IDXGIAdapter3? _adapter3;
     private readonly ID3D12Device1? _device1;
 
-    // Video memory this device has handed to models and never got back, tracked
-    // alongside the pool's own buffers so a reading can say which allocation
-    // grew rather than only that something did.
-    private ulong _persistentBytes;
-    // The same for streamed models, whose weights are in system memory and
-    // belong in the shared column.
-    private ulong _streamedBytes;
-
     public IDMLDevice1 Device { get; }
 
     public string AdapterName { get; }
@@ -62,175 +54,6 @@ public sealed unsafe class DmlDevice : IDisposable
     /// <summary>The adapter's vendor and device ids and its driver's
     /// version: what a measurement of this device stays true for.</summary>
     public string AdapterKey { get; }
-
-    /// <summary>Every video memory reading taken so far. Sampling costs one
-    /// cheap DXGI call per submission, so it is always on; a caller that does
-    /// not want the history to grow across a long session clears it.</summary>
-    public MemoryLog Memory { get; } = new();
-
-    /// <summary>What the caller is in the middle of, attached to every reading
-    /// taken from now on. The device cannot tell a UNet dispatch from a VAE one,
-    /// so whoever is driving it labels the phases.</summary>
-    public string CurrentStage { get; set; } = "";
-
-    /// <summary>Take a reading now. Submissions sample themselves; this is for
-    /// the moments in between — after a model is disposed, say, where the point
-    /// is to confirm the memory actually came back.</summary>
-    public void Sample(string what)
-    {
-        if (_adapter3 is null)
-        {
-            return;
-        }
-        (QueryVideoMemoryInfo local, QueryVideoMemoryInfo nonLocal) = QueryMemory();
-        // The inputs buffer lives in system memory (see DmlBufferPool), so it
-        // is reported on its own and counted under shared, not local.
-        Memory.Add(CurrentStage, what, local.CurrentUsage, local.Budget, nonLocal.CurrentUsage,
-            _persistentBytes + _pool.WindowBytes, _pool.TemporaryBytes, _pool.InputsBytes,
-            _pool.OutputsBytes, _pool.TrackedShared + _streamedBytes);
-    }
-
-    /// <summary>Video memory as it stands right now, without recording it:
-    /// what this process holds, and what the OS is currently willing to let it
-    /// hold. The budget is the number worth deciding against — it already falls
-    /// when other processes take memory, and crossing it is where the working
-    /// set starts spilling to system memory. Both are zero on an adapter that
-    /// does not report them, which callers should read as "do not gamble".</summary>
-    public (ulong Usage, ulong Budget) VideoMemory()
-    {
-        if (_adapter3 is null)
-        {
-            return (0, 0);
-        }
-        QueryVideoMemoryInfo local = QueryMemory().Local;
-        return (local.CurrentUsage, local.Budget);
-    }
-
-    /// <summary>DXGI's two segment groups: local is the card's own memory,
-    /// non-local the system memory the working set spills into. DXGI refuses
-    /// to report on a removed device, and the removal can land here first —
-    /// it is noticed asynchronously, after the submission that caused it has
-    /// already been waited for — so the refusal is translated into the reason.</summary>
-    private (QueryVideoMemoryInfo Local, QueryVideoMemoryInfo NonLocal) QueryMemory()
-    {
-        try
-        {
-            return (_adapter3!.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local),
-                _adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.NonLocal));
-        }
-        catch (SharpGenException exception)
-        {
-            Result removed = _d3dDevice.DeviceRemovedReason;
-            if (removed.Failure)
-            {
-                throw new DeviceRemovedException(
-                    $"the device was removed: {removed} ({exception.Message})");
-            }
-            throw;
-        }
-    }
-
-    /// <summary>A model is giving its weights back.</summary>
-    internal void ForgetPersistent(ulong bytes, bool streamed)
-    {
-        if (streamed)
-        {
-            _streamedBytes -= bytes;
-        }
-        else
-        {
-            _persistentBytes -= bytes;
-        }
-    }
-
-    /// <summary>Occupy <paramref name="bytes"/> of video memory until the
-    /// result is disposed, at the highest residency priority, so that under
-    /// pressure the OS pages everything else out first. It stands in for a
-    /// smaller card — the only way to test what a run does when the weights
-    /// do not fit without owning one.</summary>
-    public IDisposable HoldVideoMemory(ulong bytes)
-    {
-        const ulong chunk = 1UL << 30;
-        var buffers = new List<ID3D12Resource>();
-        try
-        {
-            for (ulong held = 0; held < bytes; held += chunk)
-            {
-                ID3D12Resource buffer = _d3dDevice.CreateCommittedResource(
-                    HeapProperties.DefaultHeapProperties, HeapFlags.None,
-                    ResourceDescription.Buffer(Math.Min(chunk, bytes - held)),
-                    ResourceStates.Common);
-                buffers.Add(buffer);
-            }
-            if (_device1 is not null && buffers.Count > 0)
-            {
-                _device1.SetResidencyPriority((uint)buffers.Count,
-                    buffers.Cast<ID3D12Pageable>().ToArray(),
-                    Enumerable.Repeat(ResidencyPriority.Maximum, buffers.Count).ToArray());
-            }
-            _d3dDevice.MakeResident(buffers.Cast<ID3D12Pageable>().ToArray());
-        }
-        catch
-        {
-            // Asking for more than the card has is the likely failure, and
-            // the chunks that did fit are not to stay held by a hog that
-            // never came to be.
-            foreach (ID3D12Resource buffer in buffers)
-            {
-                buffer.Dispose();
-            }
-            throw;
-        }
-        return new Held(buffers);
-    }
-
-    private sealed class Held : IDisposable
-    {
-        private readonly List<ID3D12Resource> _buffers;
-
-        public Held(List<ID3D12Resource> buffers) => _buffers = buffers;
-
-        public void Dispose()
-        {
-            foreach (ID3D12Resource buffer in _buffers)
-            {
-                buffer.Dispose();
-            }
-        }
-    }
-
-    /// <summary>One adapter DirectML could run on. <paramref name="Index"/> is
-    /// the value to hand the constructor; indices follow DXGI's
-    /// high-performance ordering, so 0 is what the default selection picks.
-    /// <paramref name="Software"/> marks CPU rasterizers (WARP). They compute
-    /// correctly at a small scale and cannot run a generation at all: a
-    /// dispatch touching a buffer over 2 GiB removes the WARP device with
-    /// DXGI_ERROR_DRIVER_INTERNAL_ERROR, and half a UNet is ~2.5 GiB. A front
-    /// end should list hardware adapters only; the CLI still opens one by
-    /// index, for the smoke test and the VAE.</summary>
-    public readonly record struct AdapterInfo(
-        int Index, string Name, ulong DedicatedMemory, bool Software);
-
-    /// <summary>Every adapter, best first, software renderers last.</summary>
-    public static IReadOnlyList<AdapterInfo> EnumerateAdapters()
-    {
-        using IDXGIFactory6 factory = DXGI.CreateDXGIFactory2<IDXGIFactory6>(false);
-        var adapters = new List<AdapterInfo>();
-        for (uint i = 0;
-             factory.EnumAdapterByGpuPreference(i, GpuPreference.HighPerformance,
-                 out IDXGIAdapter1? adapter).Success;
-             i++)
-        {
-            using (adapter)
-            {
-                AdapterDescription1 description = adapter!.Description1;
-                adapters.Add(new AdapterInfo((int)i, description.Description,
-                    (ulong)description.DedicatedVideoMemory,
-                    (description.Flags & AdapterFlags.Software) != AdapterFlags.None));
-            }
-        }
-        return adapters;
-    }
 
     /// <summary>Create the device on one adapter. The default picks the first
     /// hardware adapter in DXGI's high-performance order; a non-negative
@@ -741,12 +564,20 @@ public sealed unsafe class DmlDevice : IDisposable
     /// <summary>Let go of the buffers the pool is holding for reuse. A chain
     /// calls this when it is disposed: its activations are no use to the
     /// decoder that follows, and they are video memory the decoder can want.</summary>
-    public void TrimBuffers() => _pool.TrimFree();
+    public void TrimBuffers()
+    {
+        RequireNothingRecorded("releasing the pool's buffers");
+        _pool.TrimFree();
+    }
 
     /// <summary>Let go of every pooled buffer, so that
     /// <see cref="VideoMemory"/> reports what the models hold and nothing
     /// else. Meant for the moment before a decision is made on that number.</summary>
-    public void ReleasePooledBuffers() => _pool.ReleaseAll();
+    public void ReleasePooledBuffers()
+    {
+        RequireNothingRecorded("releasing the pool's buffers");
+        _pool.ReleaseAll();
+    }
 
     /// <summary>The floor under the scratch buffer's size; see
     /// <see cref="DmlBufferPool.EnsureTemporary"/>. Zero clears it.</summary>
@@ -910,27 +741,12 @@ public sealed unsafe class DmlDevice : IDisposable
         }
     }
 
-    /// <summary>What memory looked like when something went wrong. The
-    /// system-memory figure is the one that distinguishes the two failures that
-    /// look alike: nothing there means the card genuinely ran out, while a large
-    /// number means the working set spilled across PCIe and the dispatch was
-    /// killed for taking too long rather than for wanting too much.</summary>
-    private string DescribeBudget()
-    {
-        if (_adapter3 is null)
-        {
-            return "";
-        }
-        (QueryVideoMemoryInfo local, QueryVideoMemoryInfo nonLocal) = QueryMemory();
-        return $" (video memory: {local.CurrentUsage >> 20} MB of a " +
-               $"{local.Budget >> 20} MB budget in use, plus " +
-               $"{nonLocal.CurrentUsage >> 20} MB in system memory)";
-    }
-
     private void ExecuteAndWait(string what)
     {
         _list.Close();
         _listClosed = true;
+        // Whatever comes of the submission, nothing is left waiting for one.
+        _recording = false;
 
         // Taken before the submission, not after it. DXGI's usage figures lag,
         // so a reading at the instant a dispatch completes can still describe
@@ -987,249 +803,6 @@ public sealed unsafe class DmlDevice : IDisposable
         _boundPipeline = null;
         _windowBound = false;
         _recordedKernelSeconds = 0;
-    }
-
-    // --- Hand-written compute kernels -------------------------------------
-    // They record into the same command list as DirectML, bind every buffer
-    // as a root UAV (the pool's buffers all live in UNORDERED_ACCESS; only
-    // the copies of streamed weights transition anything, around themselves)
-    // and submit through the same residency and removal checks.
-
-    internal ID3D12Device D3D12 => _d3dDevice;
-
-    private Kernels.KernelLibrary? _kernels;
-
-    /// <summary>The hand-written kernels, their root signature made on first use.</summary>
-    internal Kernels.KernelLibrary Kernels => _kernels ??= new Kernels.KernelLibrary(this);
-
-    private ID3D12RootSignature? _boundRootSignature;
-    private ID3D12PipelineState? _boundPipeline;
-
-    /// <summary>Record one dispatch of a hand-written kernel.</summary>
-    internal void RecordKernel(ID3D12RootSignature rootSignature, ID3D12PipelineState pipeline,
-        ReadOnlySpan<uint> constants, ReadOnlySpan<ulong> uavAddresses,
-        uint groupsX, uint groupsY, uint groupsZ)
-    {
-        _recordingKernels = true;
-        if (!ReferenceEquals(_boundRootSignature, rootSignature))
-        {
-            _list.SetComputeRootSignature(rootSignature);
-            _boundRootSignature = rootSignature;
-        }
-        if (!ReferenceEquals(_boundPipeline, pipeline))
-        {
-            _list.SetPipelineState(pipeline);
-            _boundPipeline = pipeline;
-        }
-        if (constants.Length > 0)
-        {
-            fixed (uint* data = constants)
-            {
-                _list.SetComputeRoot32BitConstants(0, (uint)constants.Length, data, 0);
-            }
-        }
-        for (int i = 0; i < uavAddresses.Length; i++)
-        {
-            _list.SetComputeRootUnorderedAccessView((uint)(1 + i), uavAddresses[i]);
-        }
-        _list.Dispatch(groupsX, groupsY, groupsZ);
-    }
-
-    /// <summary>Make every earlier write visible to every later read.</summary>
-    internal void RecordUavBarrier() => _list.ResourceBarrierUnorderedAccessView(null!);
-
-    /// <summary>Copy <paramref name="size"/> bytes between two buffers that
-    /// both sit in UNORDERED_ACCESS (or, for a source in system memory that
-    /// is only ever copied from, COPY_SOURCE).</summary>
-    internal void RecordCopy(ID3D12Resource destination, ulong destinationOffset,
-        ID3D12Resource source, ulong sourceOffset, ulong size, bool sourceIsCopySource)
-    {
-        _list.ResourceBarrierTransition(destination, ResourceStates.UnorderedAccess, ResourceStates.CopyDest);
-        if (!sourceIsCopySource)
-        {
-            _list.ResourceBarrierTransition(source, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
-        }
-        _list.CopyBufferRegion(destination, destinationOffset, source, sourceOffset, size);
-        if (!sourceIsCopySource)
-        {
-            _list.ResourceBarrierTransition(source, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
-        }
-        _list.ResourceBarrierTransition(destination, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
-    }
-
-    /// <summary>Something the next submission touches besides the pool.</summary>
-    internal void AddResident(ID3D12Pageable pageable) => _residencySet.Add(pageable);
-
-    /// <summary>Run what has been recorded since the last submission, with
-    /// the pool and whatever <see cref="AddResident"/> named made resident
-    /// first, and wait for it.</summary>
-    internal void SubmitKernels(string what)
-    {
-        _recordingKernels = false;
-        var extra = new HashSet<ID3D12Pageable>(_residencySet);
-        _residencySet.Clear();
-        _pool.CollectInto(_residencySet);
-        extra.ExceptWith(_residencySet);
-        _residencySet.AddRange(extra);
-        ExecuteAndWait(what);
-    }
-
-    /// <summary>The pool's window buffer, grown to at least
-    /// <paramref name="size"/>: where streamed weights are copied before a
-    /// dispatch reads them.</summary>
-    internal ID3D12Resource Window(ulong size)
-    {
-        // A second use within one submission would overwrite (or, grown,
-        // free) the window an earlier recorded dispatch still reads.
-        if (_windowBound)
-        {
-            throw new InvalidOperationException("the window is already bound in this submission");
-        }
-        _pool.EnsureWindow(size);
-        _windowBound = true;
-        return _pool.Window;
-    }
-
-    private bool _windowBound;
-    private bool _recordingKernels;
-
-    // Set between a submission closing the list and resetting it: a failed
-    // submission leaves it closed, and closing it again would throw.
-    private bool _listClosed;
-
-    /// <summary>Throw away whatever has been recorded since the last
-    /// submission: a kernel link that failed partway must not leave
-    /// dispatches behind for the next submission to run against buffers
-    /// that are gone by then.</summary>
-    internal void AbandonRecording()
-    {
-        _residencySet.Clear();
-        _boundRootSignature = null;
-        _boundPipeline = null;
-        _windowBound = false;
-        _recordingKernels = false;
-        _recordedKernelSeconds = 0;
-        // A lost device has nothing left to reuse, and resetting its list
-        // would only throw over the failure that is being reported.
-        if (_d3dDevice.DeviceRemovedReason.Failure)
-        {
-            return;
-        }
-        if (!_listClosed)
-        {
-            _list.Close();
-        }
-        _allocator.Reset();
-        _list.Reset(_allocator);
-        _listClosed = false;
-    }
-
-    /// <summary>How long one submission of kernels may be estimated to run.
-    /// Windows resets a GPU that does not answer for two seconds, so work
-    /// recorded past this is submitted in parts; a quarter of that leaves
-    /// room for estimates that are off.</summary>
-    internal double KernelSubmitSeconds { get; set; } = 0.5;
-
-    private double _recordedKernelSeconds;
-
-    /// <summary>Account for a dispatch estimated to take
-    /// <paramref name="seconds"/> before it is recorded: what is recorded so
-    /// far is submitted first when the two together would run past
-    /// <see cref="KernelSubmitSeconds"/>. A dispatch is never split here;
-    /// one too long on its own is the caller's to cut into parts.</summary>
-    internal void BeforeKernelWork(double seconds)
-    {
-        if (_recordedKernelSeconds > 0 && _recordedKernelSeconds + seconds > KernelSubmitSeconds)
-        {
-            SubmitKernels("kernels");
-        }
-        _recordedKernelSeconds += seconds;
-    }
-
-    /// <summary>A buffer of video memory for a model's weights, or of system
-    /// memory (write-combined, CPU-written, only ever copied from) when
-    /// <paramref name="streamed"/>, counted in the device's memory figures
-    /// until <see cref="ForgetPersistent"/>.</summary>
-    internal ID3D12Resource CreateWeightBuffer(ulong size, bool streamed)
-    {
-        ID3D12Resource buffer;
-        if (streamed)
-        {
-            buffer = _d3dDevice.CreateCommittedResource(
-                new HeapProperties(CpuPageProperty.WriteCombine, MemoryPool.L0), HeapFlags.None,
-                ResourceDescription.Buffer(size), ResourceStates.CopySource);
-            _streamedBytes += size;
-        }
-        else
-        {
-            buffer = _d3dDevice.CreateCommittedResource(
-                HeapProperties.DefaultHeapProperties, HeapFlags.None,
-                ResourceDescription.Buffer(size, ResourceFlags.AllowUnorderedAccess),
-                ResourceStates.Common);
-            _persistentBytes += size;
-            _device1?.SetResidencyPriority(1, new ID3D12Pageable[] { buffer },
-                new[] { ResidencyPriority.High });
-        }
-        return buffer;
-    }
-
-    /// <summary>Fill a video-memory buffer from the host through the staging
-    /// buffer, a chunk per submission. The buffer is left in
-    /// UNORDERED_ACCESS, where everything the kernels bind lives.</summary>
-    internal void UploadToBuffer(ID3D12Resource destination, ulong destinationOffset,
-        ReadOnlySpan<byte> data, bool firstUse)
-    {
-        // It submits what is recorded: never in the middle of a kernel link.
-        if (_recordingKernels)
-        {
-            throw new InvalidOperationException("an upload in the middle of recorded kernels");
-        }
-        const int chunk = 256 << 20;
-        bool promoted = !firstUse;
-        try
-        {
-            for (int offset = 0; offset < data.Length; offset += chunk)
-            {
-                int size = Math.Min(chunk, data.Length - offset);
-                _pool.EnsureInputs((ulong)size);
-                byte* mapped = _pool.Inputs.Map<byte>(0);
-                try
-                {
-                    fixed (byte* source = data.Slice(offset, size))
-                    {
-                        Buffer.MemoryCopy(source, mapped, size, size);
-                    }
-                }
-                finally
-                {
-                    _pool.Inputs.Unmap(0);
-                }
-                _residencySet.Clear();
-                _residencySet.Add(destination);
-                _residencySet.Add(_pool.Inputs);
-                // A buffer created in COMMON is promoted to COPY_DEST by its
-                // first copy; after that it lives in UNORDERED_ACCESS.
-                if (promoted)
-                {
-                    _list.ResourceBarrierTransition(destination,
-                        ResourceStates.UnorderedAccess, ResourceStates.CopyDest);
-                }
-                _list.ResourceBarrierTransition(_pool.Inputs,
-                    ResourceStates.UnorderedAccess, ResourceStates.CopySource);
-                _list.CopyBufferRegion(destination, destinationOffset + (ulong)offset, _pool.Inputs, 0,
-                    (ulong)size);
-                _list.ResourceBarrierTransition(_pool.Inputs,
-                    ResourceStates.CopySource, ResourceStates.UnorderedAccess);
-                _list.ResourceBarrierTransition(destination,
-                    ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
-                promoted = true;
-                ExecuteAndWait("upload weights");
-            }
-        }
-        finally
-        {
-            _pool.ReleaseStaging();
-        }
     }
 
     /// <summary>A pooled video-memory buffer for a tensor of

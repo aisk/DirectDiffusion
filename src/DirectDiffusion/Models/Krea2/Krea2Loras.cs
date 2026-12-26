@@ -13,22 +13,13 @@ namespace DirectDiffusion.Models.Krea2;
 /// towers are refused on their names.</summary>
 public static partial class Krea2Loras
 {
-    public const string Dit = "dit";
-    public const string TextEncoder = "te";
-
     public static readonly LoraLayout Layout = new("Krea 2",
         new[]
         {
-            new LoraTower(Dit, "transformer", "unet", "diffusion_model", "transformer", ""),
-            new LoraTower(TextEncoder, "Qwen3-VL text encoder", "te", "text_encoders"),
+            new LoraTower(SplitFiles.Dit, "transformer", "unet", "diffusion_model", "transformer", ""),
+            new LoraTower(SplitFiles.Te, "Qwen3-VL text encoder", "te", "text_encoders"),
         },
-        new Dictionary<string, string>
-        {
-            ["te1"] = "was trained for SDXL, whose text encoders are two CLIP towers " +
-                      "where Krea 2 has Qwen3-VL",
-            ["te2"] = "was trained for SDXL, whose text encoders are two CLIP towers " +
-                      "where Krea 2 has Qwen3-VL",
-        });
+        SplitFiles.RefuseClip("Krea 2", "Qwen3-VL"));
 
     /// <summary>A block layer's own name and its diffusers name.</summary>
     private static readonly (string Own, string Diffusers)[] BlockLayers =
@@ -87,20 +78,5 @@ public static partial class Krea2Loras
         {
             yield return name + ".weight";
         }
-    }
-
-    /// <summary>The other names a text encoder weight goes by in a LoRA,
-    /// for a file keyed <c>model.layers.…</c>: kohya drops the
-    /// <c>model.</c>, and ComfyUI's generic names put its wrapper,
-    /// <c>qwen3vl_4b.transformer.</c>, in front — or only
-    /// <c>transformer.</c>.</summary>
-    public static IEnumerable<string> TextEncoderAliases(string key)
-    {
-        if (key.StartsWith("model.", StringComparison.Ordinal))
-        {
-            yield return key["model.".Length..];
-        }
-        yield return "transformer." + key;
-        yield return "qwen3vl_4b.transformer." + key;
     }
 }

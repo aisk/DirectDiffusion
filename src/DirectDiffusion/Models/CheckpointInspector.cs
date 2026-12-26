@@ -298,25 +298,27 @@ public static class CheckpointInspector
             return $"the weights are stored as {dataType}; this library reads F16, BF16 and F32, " +
                    "so pick a checkpoint that is not quantized";
         }
+        if (ModelFamilies.All.FirstOrDefault(family => family.Runs(report)) is { } runs)
+        {
+            return $"this is a checkpoint for {runs.Title}, which this library runs";
+        }
         if (report.Kind != CheckpointKind.SdxlBase)
         {
+            string families = Families("and");
             // Plain ASCII throughout: this goes to a console whose code page
             // turns anything else into mojibake.
             return report.Kind switch
             {
-                CheckpointKind.Anima => "an Anima transformer",
-                CheckpointKind.QwenImage => "a Qwen-Image 2.1 transformer",
-                CheckpointKind.Krea2 => "a Krea 2 transformer",
                 CheckpointKind.SdxlRefiner =>
                     "this is the SDXL refiner, which carries only the bigG text encoder; " +
                     "pick an SDXL base checkpoint",
                 CheckpointKind.StableDiffusion1 =>
-                    "this is a Stable Diffusion 1.x checkpoint; this library runs SDXL, Anima, Qwen-Image 2.1 and Krea 2",
+                    $"this is a Stable Diffusion 1.x checkpoint; this library runs {families}",
                 CheckpointKind.StableDiffusion2 =>
-                    "this is a Stable Diffusion 2.x checkpoint; this library runs SDXL, Anima, Qwen-Image 2.1 and Krea 2",
+                    $"this is a Stable Diffusion 2.x checkpoint; this library runs {families}",
                 CheckpointKind.MmDit =>
                     "this is an SD3 or Flux checkpoint, a diffusion transformer this library " +
-                    "does not run; this library runs SDXL, Anima, Qwen-Image 2.1 and Krea 2",
+                    $"does not run; this library runs {families}",
                 CheckpointKind.Lora =>
                     "this is a LoRA, not a checkpoint; pick the checkpoint it was " +
                     "trained against",
@@ -324,15 +326,21 @@ public static class CheckpointInspector
                     "this is a ControlNet, not a checkpoint; pick a checkpoint",
                 CheckpointKind.VaeOnly =>
                     "this file holds only a VAE, with no diffusion model; pick a " +
-                    "single-file SDXL checkpoint, an Anima, a Qwen-Image 2.1 or a Krea 2 transformer",
+                    $"checkpoint for {Families("or")}",
                 CheckpointKind.Embedding =>
                     "this is a textual-inversion embedding, not a checkpoint",
-                _ => "no model.diffusion_model.* tensors - not a single-file SDXL " +
-                     "checkpoint, an Anima, a Qwen-Image 2.1 or a Krea 2 transformer",
+                _ => $"no diffusion model this library knows; it runs checkpoints for {families}",
             };
         }
         return "this SDXL checkpoint is missing " + NameParts(report.Missing) +
                "; pick one that carries all four models";
+    }
+
+    /// <summary>Every family's title in one list.</summary>
+    private static string Families(string conjunction)
+    {
+        string[] titles = ModelFamilies.All.Select(family => family.Title).ToArray();
+        return $"{string.Join(", ", titles[..^1])} {conjunction} {titles[^1]}";
     }
 
     /// <summary>The models named as a list, in English.</summary>

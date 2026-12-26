@@ -1,5 +1,7 @@
 using DirectDiffusion.Dml;
+using DirectDiffusion.Pipeline;
 using DirectDiffusion.Tensors;
+using Vortice.DirectML;
 
 namespace DirectDiffusion.Graph;
 
@@ -79,6 +81,111 @@ public static class Transformer
             embedding[half + i] = MathF.Sin(angle);
         }
         return embedding;
+    }
+
+    /// <summary>What a sequence's length is padded to a multiple of when the
+    /// blocks compute at <paramref name="compute"/>; 1 pads nothing.</summary>
+    public static int SequenceAlignment(ComputePrecision compute) =>
+        compute == ComputePrecision.Float16 ? HalfComputeAlignment : 1;
+
+    /// <summary>Three-axis rotary tables as Flux lays them out, one row per
+    /// position and one column per pair of head features: the pairs of
+    /// <paramref name="axes"/>[a] features turn with the position's
+    /// coordinate on axis a, at frequencies theta^(−2k/axes[a]). The angles
+    /// are taken in double, as the references take them, and narrowed after.
+    /// Returned as [1, positions, 1, pairs] to broadcast over heads.</summary>
+    public static (HostTensor Cos, HostTensor Sin) RopeTables(int[] axes, double theta,
+        IReadOnlyList<(double First, double Second, double Third)> positions)
+    {
+        double[] frequencies = axes.SelectMany(axis => Enumerable.Range(0, axis / 2)
+            .Select(k => 1.0 / Math.Pow(theta, 2.0 * k / axis))).ToArray();
+        int pairs = frequencies.Length;
+        var cos = new float[positions.Count * pairs];
+        var sin = new float[positions.Count * pairs];
+        for (int row = 0; row < positions.Count; row++)
+        {
+            (double first, double second, double third) = positions[row];
+            int pair = 0;
+            for (int axis = 0; axis < axes.Length; axis++)
+            {
+                double position = axis == 0 ? first : axis == 1 ? second : third;
+                for (int k = 0; k < axes[axis] / 2; k++, pair++)
+                {
+                    double angle = position * frequencies[pair];
+                    cos[row * pairs + pair] = (float)Math.Cos(angle);
+                    sin[row * pairs + pair] = (float)Math.Sin(angle);
+                }
+            }
+        }
+        return (HostTensor.FromFloats(cos, 1, positions.Count, 1, pairs),
+            HostTensor.FromFloats(sin, 1, positions.Count, 1, pairs));
+    }
+
+    /// <summary>A latent [channels, rows × patch, columns × patch] as tokens,
+    /// [1, 1, rows × columns, channels × patch²]: a token's features are its
+    /// cells' channels, channel-major, then row, then column.</summary>
+    public static HostTensor Patchify(float[] latent, int channels, int rows, int columns, int patch)
+    {
+        var tokens = new float[latent.Length];
+        ForEachCell(channels, rows, columns, patch, (token, cell) => tokens[token] = latent[cell]);
+        return HostTensor.FromFloats(tokens, 1, 1, rows * columns, channels * patch * patch);
+    }
+
+    /// <summary><see cref="Patchify"/> undone: [1, channels, rows × patch,
+    /// columns × patch].</summary>
+    public static HostTensor Unpatchify(float[] tokens, int channels, int rows, int columns, int patch)
+    {
+        var latent = new float[tokens.Length];
+        ForEachCell(channels, rows, columns, patch, (token, cell) => latent[cell] = tokens[token]);
+        return HostTensor.FromFloats(latent, 1, channels, rows * patch, columns * patch);
+    }
+
+    private static void ForEachCell(int channels, int rows, int columns, int patch, Action<int, int> visit)
+    {
+        int height = rows * patch, width = columns * patch, token = 0;
+        for (int i = 0; i < rows; i++)
+        {
+            for (int j = 0; j < columns; j++)
+            {
+                for (int c = 0; c < channels; c++)
+                {
+                    for (int p = 0; p < patch; p++)
+                    {
+                        for (int q = 0; q < patch; q++)
+                        {
+                            visit(token++, (c * height + i * patch + p) * width + j * patch + q);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>How many rows of queries one attention operator takes at a
+    /// time (see <see cref="AttendInChunks"/>).</summary>
+    private const int QueryChunk = 1024;
+
+    /// <summary>The first <paramref name="rows"/> queries over every key
+    /// under a count of real ones, a chunk of rows per link, since a compiled
+    /// graph's scratch is the sum of its intermediates and the scores are
+    /// most of it. The four names are the chain's; the pieces are set under
+    /// the names returned, in row order, for the caller to join and drop,
+    /// and the chain is left cut after the last.</summary>
+    public static IReadOnlyList<string> AttendInChunks(GraphChain chain, string query, string key, string value,
+        string keyLength, int heads, int rows)
+    {
+        var chunks = new List<string>();
+        for (int start = 0; start < rows; start += QueryChunk)
+        {
+            string name = $"attended{chunks.Count}";
+            chain.Set(name, Layers.Attend(
+                Layers.Slice(chain.Get(query), 2, start, Math.Min(QueryChunk, rows - start)),
+                chain.Get(key), chain.Get(value), heads, chain.Get(keyLength),
+                MultiheadAttentionMaskType.KeySequenceLength));
+            chunks.Add(name);
+            chain.Cut();
+        }
+        return chunks;
     }
 
     /// <summary>Each head's query or key normalized on its own: the packed

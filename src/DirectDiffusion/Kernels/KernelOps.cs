@@ -115,9 +115,8 @@ internal sealed class KernelOps
     /// <paramref name="extent"/> estimated at <paramref name="seconds"/> is
     /// cut into — a multiple of <paramref name="tile"/> — so that no part
     /// takes more than half a submission's time.</summary>
-    private int PartSize(int extent, int tile, double seconds)
+    internal static int PartSize(int extent, int tile, double seconds, double limit)
     {
-        double limit = _device.KernelSubmitSeconds / 2;
         if (seconds <= limit)
         {
             return extent;
@@ -249,7 +248,7 @@ internal sealed class KernelOps
         GpuView g = epilogue == 1 ? gate.Buffer : y;
         GpuView g2 = epilogue == 1 && gate.Added is GpuView added ? added : g;
         double seconds = Seconds(2.0 * m * n * k, attention: false, half);
-        int part = PartSize(m, bm, seconds);
+        int part = PartSize(m, bm, seconds, _device.KernelSubmitSeconds / 2);
         // Rows are independent, so a product cut into parts of rows gives
         // the same bits as one dispatch.
         for (int row0 = 0; row0 < m; row0 += part)
@@ -257,7 +256,7 @@ internal sealed class KernelOps
             int rowsHere = Math.Min(part, m - row0);
             _device.BeforeKernelWork(seconds * rowsHere / m);
             int split = gate.Split == int.MaxValue ? int.MaxValue : Math.Max(0, gate.Split - row0);
-            ReadOnlySpan<uint> constants = stackalloc uint[]
+            uint[] constants =
             {
                 (uint)rowsHere, (uint)n, (uint)k, (uint)lda, (uint)ldy,
                 (uint)split, (uint)gate.First, (uint)gate.Second,
@@ -274,7 +273,7 @@ internal sealed class KernelOps
         }
     }
 
-    private static (uint X, uint Y) Fold(int groups) =>
+    internal static (uint X, uint Y) Fold(int groups) =>
         groups <= 65535 ? ((uint)groups, 1u) : (65535u, (uint)((groups + 65534) / 65535));
 
     /// <summary>y = norm(x) · (1 + scale) + shift per row of the fp32
@@ -439,7 +438,7 @@ internal sealed class KernelOps
         ComputeKernel kernel = _library.Get("attention.hlsl", defines.ToArray());
         int blockQueries = half ? 64 : 32;
         double seconds = Seconds(4.0 * queries * keys * headSize * heads, attention: true, half);
-        int part = PartSize(queries, blockQueries, seconds);
+        int part = PartSize(queries, blockQueries, seconds, _device.KernelSubmitSeconds / 2);
         GpuView[] buffers = { q, k, v, o, limit?.Buffer ?? q, gate?.Buffer ?? q };
         // Each query is computed on its own, so parts of the queries give
         // the same bits as one dispatch.

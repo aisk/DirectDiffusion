@@ -265,17 +265,16 @@ internal sealed class CommandLine
     /// weights may keep between steps, in MiB, or "auto" to take what the
     /// card has free when the model is built. Left out, everything stays
     /// resident. --weights is <see cref="Weights"/>; --compute is the
-    /// precision the model's blocks run at, the family's own when left out
+    /// precision the model's blocks run at, left to the family when not given
     /// (see <see cref="GenerationOptions.DenoiserCompute"/>).</summary>
-    public GenerationOptions DenoiserMemory(GenerationOptions options, IModelFamily family,
-        bool allowAuto = true)
+    public GenerationOptions DenoiserMemory(GenerationOptions options, bool allowAuto = true)
     {
         options = options with
         {
             DenoiserWeights = Weights(),
             DenoiserCompute = Value("--compute") switch
             {
-                null => family.DefaultCompute,
+                null => null,
                 "fp32" => ComputePrecision.Float32,
                 "fp16" => ComputePrecision.Float16,
                 string other => Fail<ComputePrecision>($"--compute {other}: fp32 or fp16"),

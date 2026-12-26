@@ -71,7 +71,7 @@ public class AnimaLoraTests
             Assert.That(dit.Keys.Any(key => key.StartsWith("llm_adapter.")), Is.False);
         }
         // The alpha of 0.5 over rank 1 halves the adapter's delta.
-        Assert.That(weights.LoadAdapter(loras)[Adapter].ToFloats(),
+        Assert.That(weights.LoadTextSide(loras)[Adapter].ToFloats(),
             Is.EqualTo(new[] { 6f, 11f, 16f, 52f, 102f, 152f }));
         HostTensor untouched = weights.LoadTextEncoder(loras)[Encoder];
         Assert.That(untouched.DataType, Is.EqualTo(HostDataType.Float32), "a LoRA with no encoder layers leaves it");
@@ -90,7 +90,7 @@ public class AnimaLoraTests
         {
             Assert.That(dit[Block].ToFloats(), Is.EqualTo(Merged));
         }
-        Assert.That(weights.LoadAdapter(loras)[Adapter].ToFloats(), Is.EqualTo(Merged));
+        Assert.That(weights.LoadTextSide(loras)[Adapter].ToFloats(), Is.EqualTo(Merged));
         Assert.That(weights.LoadTextEncoder(loras)[Encoder].ToFloats(), Is.EqualTo(Merged));
     }
 

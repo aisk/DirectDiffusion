@@ -75,7 +75,26 @@ public interface IPromptEncoder : IDisposable
     /// <summary>The encoder's output for one text, as the arrays the
     /// family's <see cref="IConditioner.Condition"/> reads: a function of
     /// the request and of the encoder, and of nothing else.</summary>
-    float[][] Encode(PromptRequest request);
+    /// <param name="trace">Told what was computed on the way, for a caller
+    /// that compares it with a reference's.</param>
+    float[][] Encode(PromptRequest request, IEncoderTrace? trace = null);
+}
+
+/// <summary>What a text encoder computes on the way to its output, handed
+/// over as it happens. The rows are packed, a width at a time; the arrays
+/// are the encoder's own, read and not kept.</summary>
+public interface IEncoderTrace
+{
+    /// <summary>The prompt's tokens as one tokenizer cut them.</summary>
+    void Tokens(string name, int[] ids);
+
+    /// <summary>The states the output is made from: at most once a prompt,
+    /// and never for an encoder with nothing to show between its tokens and
+    /// its output.</summary>
+    void Hidden(string name, float[] values, int width);
+
+    /// <summary>One of the arrays the encoder returns, in their order.</summary>
+    void Output(string name, float[] values, int width);
 }
 
 public static class Conditioners
@@ -93,7 +112,7 @@ public static class Conditioners
     {
         using IPromptEncoder encoder = conditioner.Open(options);
         return conditioner.Condition(options, conditioner.Requests(options, branches)
-            .Select(encoder.Encode).ToArray());
+            .Select(request => encoder.Encode(request)).ToArray());
     }
 
     /// <summary>The branch count a run wants is 1 or 2, and what the

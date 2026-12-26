@@ -20,17 +20,14 @@ namespace DirectDiffusion.Models.QwenImage;
 /// <see cref="Transformer.HalfComputeAlignment"/> rows; it changes
 /// nothing the model reads, since the count of real keys and the causal
 /// table close over it.</summary>
-public sealed class QwenImageConditioning : Conditioning
+public sealed class QwenImageConditioning : SequenceConditioning
 {
-    public const string ContextName = "context";
     public const string TextMaskName = "text_mask";
     public const string KeyLengthName = "key_length";
     public const string CosName = "cos";
     public const string SinName = "sin";
 
     public static readonly string[] Names = { ContextName, TextMaskName, KeyLengthName, CosName, SinName };
-
-    private readonly IReadOnlyDictionary<string, HostTensor>[] _branches;
 
     /// <param name="contexts">Each branch's rows, [rows, width] packed, negative first.</param>
     /// <param name="width">The rows' width, the text encoder's.</param>
@@ -41,25 +38,22 @@ public sealed class QwenImageConditioning : Conditioning
     /// shorter branch.</param>
     public QwenImageConditioning(IReadOnlyList<float[]> contexts, int width, int latentRows, int latentColumns,
         int alignment = 1)
+        : base(contexts, width,
+            longest => Transformer.PaddedRows(latentRows * latentColumns, longest, alignment),
+            (real, rows) => Beside(latentRows, latentColumns, real, rows))
     {
-        int imageTokens = latentRows * latentColumns;
-        int longest = contexts.Max(context => context.Length / width);
-        Rows = Transformer.PaddedRows(imageTokens, longest, alignment);
-        _branches = contexts.Select(context =>
+    }
+
+    private static Dictionary<string, HostTensor> Beside(int latentRows, int latentColumns, int real, int rows)
+    {
+        (HostTensor cos, HostTensor sin) = QwenImageDit.RopeTables(latentRows, latentColumns, real, rows);
+        return new Dictionary<string, HostTensor>
         {
-            int rows = context.Length / width;
-            var padded = new float[Rows * width];
-            Array.Copy(context, padded, context.Length);
-            (HostTensor cos, HostTensor sin) = QwenImageDit.RopeTables(latentRows, latentColumns, rows, Rows);
-            return (IReadOnlyDictionary<string, HostTensor>)new Dictionary<string, HostTensor>
-            {
-                [ContextName] = HostTensor.FromFloats(padded, 1, 1, Rows, width),
-                [TextMaskName] = HostTensor.FromInt32(CausalTable(rows, Rows), 1, 1, Rows, Rows),
-                [KeyLengthName] = HostTensor.FromInt32(new[] { imageTokens + rows }, 1, 1, 1, 1),
-                [CosName] = cos,
-                [SinName] = sin,
-            };
-        }).ToArray();
+            [TextMaskName] = HostTensor.FromInt32(CausalTable(real, rows), 1, 1, rows, rows),
+            [KeyLengthName] = HostTensor.FromInt32(new[] { latentRows * latentColumns + real }, 1, 1, 1, 1),
+            [CosName] = cos,
+            [SinName] = sin,
+        };
     }
 
     /// <summary>The boolean table the text rows attend under: row i may
@@ -80,50 +74,27 @@ public sealed class QwenImageConditioning : Conditioning
         return mask;
     }
 
-    /// <summary>The context length the graphs are compiled for: the longer
-    /// branch's own.</summary>
-    public int Rows { get; }
-
-    public override int Branches => _branches.Length;
-
-    public override IReadOnlyDictionary<string, HostTensor> Branch(int index) => _branches[index];
-
-    public override string Specialization => Rows.ToString();
 }
 
 /// <summary>Qwen-Image 2.1's prompt encoding: Qwen3-VL over the prompt, and
 /// over the negative prompt when the guidance is on, on the CPU.</summary>
-public sealed class QwenImageConditioner : IConditioner
+public sealed class QwenImageConditioner : SplitFileConditioner
 {
-    public IPromptEncoder Open(GenerationOptions options) =>
-        new Encoder(new QwenImageTextEncoder(options.CheckpointPath,
-            options.ComponentPath(QwenImageFamily.TextEncoderComponent.Id)
-            ?? throw new ArgumentException("Qwen-Image needs its text encoder file"),
-            options.Loras));
+    protected override IPromptEncoder Open(string checkpointPath, string textEncoderPath,
+        IReadOnlyList<LoraSpec> loras) => new QwenImageTextEncoder(checkpointPath, textEncoderPath, loras);
 
-    /// <summary>Each prompt is encoded at its own length; the branches are
-    /// padded to one another when the conditioning is put together.</summary>
-    public IReadOnlyList<PromptRequest> Requests(GenerationOptions options, int branches) =>
-        Conditioners.Prompts(options, branches).Select(prompt => new PromptRequest(prompt, 0)).ToArray();
-
-    public Conditioning Condition(GenerationOptions options, IReadOnlyList<float[][]> encoded) =>
+    public override Conditioning Condition(GenerationOptions options, IReadOnlyList<float[][]> encoded) =>
         Conditioning(encoded.Select(rows => rows[0]).ToArray(), QwenImageTextEncoder.Width, options);
-
-    public bool TakesContextRows => true;
 
     /// <summary>One branch from rows at the width this checkpoint's text
     /// input projects, read off its header — a small transformer of the
     /// real shape has a small width.</summary>
-    public Conditioning FromContextRows(GenerationOptions options, float[] values)
+    public override Conditioning FromContextRows(GenerationOptions options, float[] values)
     {
         int width;
         using (var checkpoint = new SafetensorsFile(options.CheckpointPath))
         {
             width = QwenImageCheckpoint.ContextWidth(checkpoint);
-        }
-        if (values.Length == 0 || values.Length % width != 0)
-        {
-            throw new ArgumentException($"{values.Length} values is not a whole number of rows of {width}");
         }
         return Conditioning(new[] { values }, width, options);
     }
@@ -133,13 +104,6 @@ public sealed class QwenImageConditioner : IConditioner
     {
         int scale = Wan22Vae.Latent.ScaleFactor;
         return new QwenImageConditioning(contexts, width, options.Height / scale, options.Width / scale,
-            options.DenoiserCompute == ComputePrecision.Float16 ? Transformer.HalfComputeAlignment : 1);
-    }
-
-    private sealed class Encoder(QwenImageTextEncoder encoder) : IPromptEncoder
-    {
-        public float[][] Encode(PromptRequest request) => new[] { encoder.Encode(request.Text) };
-
-        public void Dispose() => encoder.Dispose();
+            Transformer.SequenceAlignment(options.ResolvedCompute));
     }
 }

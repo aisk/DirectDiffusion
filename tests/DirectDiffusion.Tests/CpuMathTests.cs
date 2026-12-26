@@ -79,4 +79,28 @@ public class CpuMathTests
                 width.ToString());
         }
     }
+
+    /// <summary>Several sequences laid end to end attend each within its
+    /// own, to the bits each gives alone.</summary>
+    [Test]
+    public void ABatchOfSequencesAttendsAsEachAlone()
+    {
+        const int sequences = 3, rows = 5, heads = 4, keyHeads = 2, dim = 8;
+        var random = new Random(3);
+        float[] Values(int count) => Enumerable.Range(0, count).Select(_ => (float)(random.NextDouble() - 0.5)).ToArray();
+        int queries = rows * heads * dim, keys = rows * keyHeads * dim;
+        float[] q = Values(sequences * queries), k = Values(sequences * keys), v = Values(sequences * keys);
+        foreach (bool causal in new[] { false, true })
+        {
+            var batch = new float[sequences * queries];
+            CpuMath.Attention(q, k, v, rows, rows, heads, keyHeads, dim, causal, batch, sequences);
+            for (int s = 0; s < sequences; s++)
+            {
+                var alone = new float[queries];
+                CpuMath.Attention(q[(s * queries)..((s + 1) * queries)], k[(s * keys)..((s + 1) * keys)],
+                    v[(s * keys)..((s + 1) * keys)], rows, rows, heads, keyHeads, dim, causal, alone);
+                Assert.That(batch[(s * queries)..((s + 1) * queries)], Is.EqualTo(alone));
+            }
+        }
+    }
 }

@@ -231,19 +231,29 @@ public sealed class GraphChain : IDisposable
         {
             throw new InvalidOperationException("cut the graph before adding a kernel link");
         }
-        foreach (string name in link.Reads)
+        try
         {
-            if (!_shapes.ContainsKey(name))
+            foreach (KernelInput input in link.Reads)
             {
-                throw new ArgumentException($"{name} is not a live value");
+                if (!_shapes.TryGetValue(input.Name, out int[]? shape))
+                {
+                    throw new ArgumentException($"{input.Name} is not a live value");
+                }
+                input.Check(_types[input.Name], shape);
             }
+        }
+        catch
+        {
+            // Its weights are uploaded already, and it is not the chain's yet.
+            link.Dispose();
+            throw;
         }
         // As after a graph (see Cut): the block's host copies are garbage now.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
         _links.Add(new Link
         {
             Kernels = link,
-            Inputs = link.Reads.ToArray(),
+            Inputs = link.Reads.Select(input => input.Name).ToArray(),
             Outputs = Array.Empty<string>(),
             DropAfter = Array.Empty<string>(),
         });

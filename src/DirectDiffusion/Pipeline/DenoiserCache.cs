@@ -48,7 +48,7 @@ public sealed class DenoiserCache : IDisposable
             return new Key(family, Path.GetFullPath(options.CheckpointPath), file.Length,
                 file.LastWriteTimeUtc.Ticks, options.Height, options.Width,
                 conditioning.Specialization, batch, options.DenoiserWeights,
-                options.DenoiserCompute, options.DenoiserBackend, LoraSpec.Stamp(options.Loras));
+                options.ResolvedCompute, options.DenoiserBackend, LoraSpec.Stamp(options.Loras));
         }
     }
 
@@ -117,6 +117,29 @@ public sealed class DenoiserCache : IDisposable
             Release();
             return null;
         }
+    }
+
+    /// <summary>Why a borrowed model does not fit the memory these options
+    /// allow, or null when it does. The budget is not part of the key,
+    /// because a model built under a looser one is still right under any
+    /// budget it fits; where its weights live was fixed when they were
+    /// uploaded, so one that does not fit is built again.
+    ///
+    /// No budget at all asks for every weight in video memory, which a model
+    /// built under a budget that streamed some of them is not: reusing it
+    /// would keep a run that switched low-VRAM mode off crossing the bus at
+    /// every step. An automatic budget never rebuilds: the model fit the
+    /// card when it was built, and it is the largest thing this process
+    /// holds.</summary>
+    public static string? Misfit(IDenoiser denoiser, GenerationOptions options)
+    {
+        if (options.DenoiserResidentBytes is ulong budget)
+        {
+            return budget < denoiser.ResidentBytes ? "over the new budget" : null;
+        }
+        return denoiser.StreamedBytes > 0 && !options.DenoiserAutoBudget
+            ? "streamed, now wanted resident"
+            : null;
     }
 
     /// <summary>Hand a borrowed model back, and say whether it was kept. It is

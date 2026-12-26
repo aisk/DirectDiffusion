@@ -150,7 +150,7 @@ internal static class GenerateCommand
             Width = width,
             Height = height,
             Steps = line.Int("--steps", 20),
-            Guidance = line.Float("--guidance", family.DefaultGuidance),
+            Guidance = line.Value("--guidance") is null ? null : line.Float("--guidance", 0),
             Sampler = line.Value("--sampler") switch
             {
                 "euler" or null => SamplerKind.Euler,
@@ -162,7 +162,7 @@ internal static class GenerateCommand
             },
             Schedule = line.Value("--schedule") switch
             {
-                null => family.DefaultSchedule,
+                null => null,
                 "leading" => ScheduleKind.Leading,
                 "linspace" => ScheduleKind.Linspace,
                 "karras" => ScheduleKind.Karras,
@@ -176,8 +176,9 @@ internal static class GenerateCommand
             ClipSkip = line.ClipSkip(family),
             TileVae = !line.Flag("--whole-vae"),
         };
-        options = line.DenoiserMemory(options, family);
-        return line.Loras(options);
+        // What was left out is the family's to say; filled in here so that
+        // what is printed and answered is what runs.
+        return line.Loras(line.DenoiserMemory(options)).For(family);
     }
 
     /// <summary>The run as the pipeline will get it: snippets expanded —

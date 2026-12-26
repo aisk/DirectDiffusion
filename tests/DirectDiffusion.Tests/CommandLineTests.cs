@@ -62,14 +62,13 @@ public class CommandLineTests
     public void TheDenoiserMemoryOptionsTakeMebibytesOrAuto()
     {
         var blank = new GenerationOptions();
-        IModelFamily anima = AnimaFamily.Instance;
-        Assert.That(Parse("--denoiser-vram", "2000", "--weights", "int8").DenoiserMemory(blank, anima),
+        Assert.That(Parse("--denoiser-vram", "2000", "--weights", "int8").DenoiserMemory(blank),
             Is.EqualTo(blank with { DenoiserResidentBytes = 2000UL << 20, DenoiserWeights = WeightStorage.Int8 }));
-        Assert.That(Parse("--denoiser-vram", "auto").DenoiserMemory(blank, anima),
+        Assert.That(Parse("--denoiser-vram", "auto").DenoiserMemory(blank),
             Is.EqualTo(blank with { DenoiserAutoBudget = true }));
-        Assert.That(() => Parse("--denoiser-vram", "auto").DenoiserMemory(blank, anima, allowAuto: false),
+        Assert.That(() => Parse("--denoiser-vram", "auto").DenoiserMemory(blank, allowAuto: false),
             Throws.TypeOf<UsageException>());
-        Assert.That(() => Parse("--denoiser-vram", "lots").DenoiserMemory(blank, anima),
+        Assert.That(() => Parse("--denoiser-vram", "lots").DenoiserMemory(blank),
             Throws.TypeOf<UsageException>().With.Message.Contains("MiB"));
 
         static CommandLine Parse(params string[] args) => CommandLine.Parse(
@@ -85,22 +84,18 @@ public class CommandLineTests
     public void TheWeightStorageAndTheComputePrecisionAreNamed()
     {
         var blank = new GenerationOptions();
-        foreach (IModelFamily family in ModelFamilies.All)
-        {
-            GenerationOptions unset = Parse().DenoiserMemory(blank, family);
-            Assert.That(unset.DenoiserCompute, Is.EqualTo(family.DefaultCompute), family.Name);
-            Assert.That(unset.DenoiserWeights, Is.EqualTo(WeightStorage.Float16), family.Name);
-        }
-        IModelFamily anima = AnimaFamily.Instance;
-        Assert.That(Parse("--compute", "fp32").DenoiserMemory(blank, anima).DenoiserCompute,
+        GenerationOptions unset = Parse().DenoiserMemory(blank);
+        Assert.That(unset.DenoiserCompute, Is.Null, "the family's to say");
+        Assert.That(unset.DenoiserWeights, Is.EqualTo(WeightStorage.Float16));
+        Assert.That(Parse("--compute", "fp32").DenoiserMemory(blank).DenoiserCompute,
             Is.EqualTo(ComputePrecision.Float32));
-        Assert.That(Parse("--compute", "fp16").DenoiserMemory(blank, anima).DenoiserCompute,
+        Assert.That(Parse("--compute", "fp16").DenoiserMemory(blank).DenoiserCompute,
             Is.EqualTo(ComputePrecision.Float16));
-        Assert.That(Parse("--weights", "fp16").DenoiserMemory(blank, anima).DenoiserWeights,
+        Assert.That(Parse("--weights", "fp16").DenoiserMemory(blank).DenoiserWeights,
             Is.EqualTo(WeightStorage.Float16));
-        Assert.That(() => Parse("--compute", "fp8").DenoiserMemory(blank, anima),
+        Assert.That(() => Parse("--compute", "fp8").DenoiserMemory(blank),
             Throws.TypeOf<UsageException>().With.Message.Contains("fp32 or fp16"));
-        Assert.That(() => Parse("--weights", "int4").DenoiserMemory(blank, anima),
+        Assert.That(() => Parse("--weights", "int4").DenoiserMemory(blank),
             Throws.TypeOf<UsageException>().With.Message.Contains("fp16, int8 or w8a8"));
 
         using var folder = new TempFolder();
@@ -108,6 +103,10 @@ public class CommandLineTests
         Command generate = Commands.Find("generate")!;
         Assert.That(() => Read("--compute", "fp32"),
             Throws.TypeOf<UsageException>().With.Message.Contains("fp32"));
+        GenerationOptions resolved = Read().Runs[0].Options;
+        Assert.That(resolved.DenoiserCompute, Is.EqualTo(ComputePrecision.Float16));
+        Assert.That(resolved.Guidance, Is.EqualTo(5f));
+        Assert.That(resolved.Schedule, Is.EqualTo(ScheduleKind.Leading));
         Assert.That(Read("--compute", "fp16", "--weights", "int8").Runs[0].Options.DenoiserWeights,
             Is.EqualTo(WeightStorage.Int8));
 
@@ -127,13 +126,12 @@ public class CommandLineTests
     public void TheBackendIsNamed()
     {
         var blank = new GenerationOptions();
-        IModelFamily anima = AnimaFamily.Instance;
-        Assert.That(Parse().DenoiserMemory(blank, anima).DenoiserBackend, Is.EqualTo(DenoiserBackend.Auto));
-        Assert.That(Parse("--backend", "kernels").DenoiserMemory(blank, anima).DenoiserBackend,
+        Assert.That(Parse().DenoiserMemory(blank).DenoiserBackend, Is.EqualTo(DenoiserBackend.Auto));
+        Assert.That(Parse("--backend", "kernels").DenoiserMemory(blank).DenoiserBackend,
             Is.EqualTo(DenoiserBackend.Kernels));
-        Assert.That(Parse("--backend", "directml").DenoiserMemory(blank, anima).DenoiserBackend,
+        Assert.That(Parse("--backend", "directml").DenoiserMemory(blank).DenoiserBackend,
             Is.EqualTo(DenoiserBackend.DirectML));
-        Assert.That(() => Parse("--backend", "cuda").DenoiserMemory(blank, anima),
+        Assert.That(() => Parse("--backend", "cuda").DenoiserMemory(blank),
             Throws.TypeOf<UsageException>().With.Message.Contains("auto, directml or kernels"));
 
         using var folder = new TempFolder();
